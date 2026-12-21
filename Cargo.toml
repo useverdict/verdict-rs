@@ -1,0 +1,10 @@
+[workspace]
+members = []
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/useverdict/verdict-rs"
+homepage = "https://useverdict.dev"
