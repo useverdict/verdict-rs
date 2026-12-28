@@ -36,18 +36,18 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check for crates
-        id: crates
-        run: if [ -d crates ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
       - name: Set up Rust
-        if: steps.crates.outputs.exists == 'true'
         run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - name: Check formatting
-        if: steps.crates.outputs.exists == 'true'
         run: cargo fmt --all --check
       - name: Lint
-        if: steps.crates.outputs.exists == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        if: steps.crates.outputs.exists == 'true'
         run: cargo test --workspace
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Test conformance baseline checks
+        run: node --test scripts/conformance-report.test.mjs
+      - name: Run conformance
+        run: scripts/run-conformance.sh full

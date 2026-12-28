@@ -1,0 +1,99 @@
+{
+  "targets": [
+    {
+      "target": "rust-level1",
+      "dialect": "pg",
+      "skipped": 0,
+      "capabilities": {},
+      "requireTelemetry": false
+    },
+    {
+      "target": "rust-pg",
+      "dialect": "pg",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "active",
+        "aot-specialized": "active",
+        "aot-shared": "active"
+      },
+      "requireTelemetry": true
+    },
+    {
+      "target": "rust-sqlite",
+      "dialect": "sqlite",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "deferred",
+        "aot-specialized": "deferred",
+        "aot-shared": "deferred"
+      },
+      "requireTelemetry": true
+    },
+    {
+      "target": "rust-pg-inline",
+      "dialect": "pg",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "active",
+        "aot-specialized": "active",
+        "aot-shared": "active"
+      },
+      "requireTelemetry": true
+    },
+    {
+      "target": "rust-pg-aot-specialized",
+      "dialect": "pg",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "active",
+        "aot-specialized": "active",
+        "aot-shared": "active"
+      },
+      "requireTelemetry": true
+    },
+    {
+      "target": "rust-pg-aot-shared",
+      "dialect": "pg",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "active",
+        "aot-specialized": "active",
+        "aot-shared": "active"
+      },
+      "requireTelemetry": true
+    },
+    {
+      "target": "rust-sqlite-inline",
+      "dialect": "sqlite",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "deferred",
+        "aot-specialized": "deferred",
+        "aot-shared": "deferred"
+      },
+      "requireTelemetry": true
+    },
+    {
+      "target": "rust-sqlite-aot-specialized",
+      "dialect": "sqlite",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "deferred",
+        "aot-specialized": "deferred",
+        "aot-shared": "deferred"
+      },
+      "requireTelemetry": true
+    },
+    {
+      "target": "rust-sqlite-aot-shared",
+      "dialect": "sqlite",
+      "skipped": 0,
+      "capabilities": {
+        "inline-sql": "deferred",
+        "aot-specialized": "deferred",
+        "aot-shared": "deferred"
+      },
+      "requireTelemetry": true
+    }
+  ]
+}

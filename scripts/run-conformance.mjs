@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { checkGatedScore, checkScore, negativeScore, readGatedSummary } from './conformance-report.mjs';
+
+const { VERDICT_CONFORMANCE_BIN: cli, CONFORMANCE_WORKER_BIN: worker,
+  CONFORMANCE_OUT_DIR: outDir, CONFORMANCE_REPORT_DIR: reportDir } = process.env;
+const mode = process.argv[2] ?? 'smoke';
+assert.ok(['smoke', 'full'].includes(mode));
+const count = mode === 'smoke' ? 1 : 25;
+const manifestPath = 'conformance-targets.json';
+const baselinePath = 'conformance-baseline.json';
+const {targets} = JSON.parse(readFileSync(manifestPath));
+const {readBaseline, scenarios, generateNegativeCase, createNegativeWorker} =
+  await import(pathToFileURL(process.env.CONFORMANCE_MODULE));
+const baseline = readBaseline(baselinePath);
+const report = {};
+const expected = new Set();
+const observed = new Set();
+
+function key(target, suite, seed) {
+  return JSON.stringify([target, suite, seed]);
+}
+
+for (const entry of baseline) {
+  const id = key(entry.target, entry.suite, entry.seed_or_scenario);
+  assert.equal(entry.check_id, 'error/UNSUPPORTED_CAPABILITY');
+  assert.equal(entry.message, 'UNIMPLEMENTED_SLICE4');
+  assert.ok(!expected.has(id), id);
+  expected.add(id);
+}
+
+function recordNegative(seed, score) {
+  const target = 'rust-negative';
+  const id = key(target, 'negative', seed);
+  assert.ok(!observed.has(id), id);
+  observed.add(id);
+  const signature = 'unsupported_capability';
+  checkScore(id, score, expected.has(id) ? signature : null);
+  const total = report[target] ??= {passed: 0, failed: 0, signatures: {}};
+  total.passed += score.passed;
+  total.failed += score.failed;
+  if (score.failed) total.signatures[signature] = total.failed;
+}
+
+function invoke(args) {
+  const command = cli.endsWith('.js') ? [process.execPath, cli] : [cli];
+  const result = spawnSync(command[0], [...command.slice(1), ...args, '--json', '--out-dir', outDir], {
+    encoding: 'utf8', timeout: 60000,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) console.error(result.stderr);
+  return result;
+}
+
+function workerArg(name, flags) {
+  return name + '="$CONFORMANCE_WORKER_BIN" ' + flags;
+}
+
+// The CLI counts every ok response as a pass, even when rejected is false.
+async function runNegative() {
+  const client = createNegativeWorker({
+    name: 'rust-negative', executable: worker, args: ['--negative-stdio'],
+  });
+  try {
+    const seeds = new Set(Array.from({length: count}, (_, i) => 'neg-' + i));
+    const mutations = new Map([
+      ['neg-5', 'excess-arity'], ['neg-20', 'zero-arity'], ['neg-38', 'bigint-entity'],
+    ]);
+    for (const seed of mutations.keys()) seeds.add(seed);
+    for (const seed of seeds) {
+      const request = generateNegativeCase(seed);
+      if (mutations.has(seed)) {
+        assert.equal(request.mutation, mutations.get(seed), seed);
+      }
+      const response = await client.evaluate(request, 5000);
+      recordNegative(seed, negativeScore(response));
+    }
+  } finally {
+    await client.close();
+  }
+}
+
+function runGated(suite, active) {
+  const args = [suite.split('-')[0], '--baseline', baselinePath, '--manifest', manifestPath];
+  const isScenarioSuite = suite.startsWith('scenarios-');
+  const dialect = active[0].dialect;
+  const minimum = isScenarioSuite ? scenarios(dialect).length : count;
+  if (!isScenarioSuite) args.push('--seeds', String(count));
+  if (suite !== 'level1') args.push('--dialect', dialect);
+  for (const {target, capability} of active) {
+    if (capability.startsWith('aot-')) continue;
+    args.push('--worker', workerArg(target, capability === 'inline-sql' ? '--stdio --inline-sql' : '--stdio'));
+  }
+  if (active.some(t => t.capability.startsWith('aot-'))) {
+    args.push('--aot-worker', workerArg('rust-pg-aot', '--aot-batch'), '--aot-seeds', String(count));
+  }
+  const summary = readGatedSummary(invoke(args), minimum);
+  assert.deepEqual(Object.keys(summary.scores).sort(), active.map(t => t.target).sort());
+  for (const {target, capability} of active) {
+    const score = summary.scores[target];
+    const requested = capability.startsWith('aot-') ? summary.aotRequested : summary.requested;
+    assert.ok(requested >= minimum);
+    if (isScenarioSuite) assert.equal(requested, minimum);
+    const matches = baseline.filter(e => e.suite === suite && e.target === target);
+    checkGatedScore(target, score, requested, matches.length, summary.skipped[target]);
+    report[isScenarioSuite ? suite + '/' + target : target] = score;
+  }
+}
+
+const active = targets.map(t => {
+  const suite = t.target === 'rust-level1' ? 'level1' : 'level2-' + t.dialect;
+  const capability = t.target.endsWith('-inline') ? 'inline-sql'
+    : t.target.includes('-aot-') ? t.target.split('-').slice(-2).join('-') : 'dynamic';
+  return {...t, suite, capability};
+}).filter(t => t.capabilities[t.capability] !== 'deferred');
+
+const suites = new Map();
+for (const target of active) {
+  const group = suites.get(target.suite) ?? [];
+  group.push(target);
+  suites.set(target.suite, group);
+}
+for (const dialect of ['pg', 'sqlite']) {
+  suites.set('scenarios-' + dialect, suites.get('level2-' + dialect));
+}
+for (const [suite, group] of suites) runGated(suite, group);
+await runNegative();
+for (const entry of baseline) {
+  const local = entry.suite === 'negative';
+  assert.ok(local ? entry.target === 'rust-negative'
+    : suites.get(entry.suite)?.some(t => t.target === entry.target), entry.target);
+  if (mode === 'full' && local) {
+    assert.ok(observed.has(key(entry.target, entry.suite, entry.seed_or_scenario)), entry.seed_or_scenario);
+  }
+}
+console.log(JSON.stringify(report, null, 2));
+if (reportDir) {
+  mkdirSync(reportDir, {recursive: true});
+  writeFileSync(join(reportDir, 'conformance-' + mode + '.json'), JSON.stringify(report, null, 2) + '\n');
+}
