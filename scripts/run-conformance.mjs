@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildConformanceReport, summarizeBaseline, renderJobSummary, checkGatedScore, checkScore, negativeScore, readGatedSummary } from './conformance-report.mjs';
+import { expectedBaselineErrors, buildConformanceReport, summarizeBaseline, renderJobSummary, checkGatedScore, checkScore, negativeScore, readGatedSummary } from './conformance-report.mjs';
 
 const { VERDICT_CONFORMANCE_BIN: cli, CONFORMANCE_WORKER_BIN: worker,
   CONFORMANCE_OUT_DIR: outDir, CONFORMANCE_REPORT_DIR: reportDir } = process.env;
@@ -102,6 +102,7 @@ async function runNegative() {
 function runGated(suite, active) {
   suiteStarted = performance.now();
   const args = [suite.split('-')[0], '--baseline', baselinePath, '--manifest', manifestPath];
+  if (mode === 'full') args.push('--replay-baseline');
   const isScenarioSuite = suite.startsWith('scenarios-');
   const dialect = active[0].dialect;
   const minimum = isScenarioSuite ? scenarios(dialect).length : count;
@@ -120,9 +121,10 @@ function runGated(suite, active) {
     const score = summary.scores[target];
     const requested = capability.startsWith('aot-') ? summary.aotRequested : summary.requested;
     assert.ok(requested >= minimum);
-    if (isScenarioSuite) assert.equal(requested, minimum);
+    if (isScenarioSuite || mode === 'smoke') assert.equal(requested, minimum);
     const matches = baseline.filter(e => e.suite === suite && e.target === target);
-    checkGatedScore(target, score, requested, matches.length, summary.skipped[target]);
+    const expectedErrors = expectedBaselineErrors(matches, mode, minimum, isScenarioSuite);
+    checkGatedScore(target, score, requested, expectedErrors, summary.skipped[target]);
     const id = capability.startsWith('aot-') ? suite + '-aot' : suite;
     recordTarget(id, target, requested, score);
     results.get(id).replayedSeeds = requested - minimum;

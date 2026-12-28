@@ -705,7 +705,7 @@ export async function readArtifact(api, runId) {
       report.suites.length === Object.keys(expected).length &&
       Object.entries(expected).every(([id, [minimum, ...names]]) =>
         report.suites.some(suite => suite.id === id &&
-          (id.startsWith("level") ? suite.requested >= minimum : suite.requested === minimum) &&
+          suite.requested === minimum && !suite.replayedSeeds &&
           suite.targets.length === names.length &&
           suite.targets.every(t => t.suiteId === id && t.requested === suite.requested) &&
           names.every(name => suite.targets.some(t => t.target === name)))
@@ -810,6 +810,12 @@ export function negativeScore(response) {
   assert.equal(response.error.code, 'UNSUPPORTED_CAPABILITY');
   assert.equal(response.error.message, 'UNIMPLEMENTED_SLICE4');
   return {passed: 0, failed: 1, signatures: {unsupported_capability: 1}};
+}
+
+/** Scenarios run as a fixed corpus. Smoke samples only the initial generated seeds. */
+export function expectedBaselineErrors(entries, mode, count, scenarios = false) {
+  if (mode === 'full' || scenarios) return entries.length;
+  return entries.filter(entry => Number(entry.seed_or_scenario.split('-').at(-1)) < count).length;
 }
 
 export function checkGatedScore(target, score, requested, baselined, skipped) {

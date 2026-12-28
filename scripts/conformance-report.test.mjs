@@ -76,3 +76,10 @@ test('counts the checked-in baseline by suite and target without double counting
   assert.equal(summary.totalBaselineEntries, entries.length);
   assert.equal(suites.flatMap(s => s.targets).reduce((n,t) => n + t.baselineEntries, 0), entries.length);
 });
+
+test('smoke counts only selected baseline errors while full checks every replay', () => {
+  const entries = ['level2-aot-0', 'level2-aot-2', 'level2-aot-26'].map(seed_or_scenario => ({seed_or_scenario}));
+  assert.equal(reporter.expectedBaselineErrors(entries, 'smoke', 1), 1);
+  assert.equal(reporter.expectedBaselineErrors(entries, 'full', 25), 3);
+  assert.equal(reporter.expectedBaselineErrors(entries, 'smoke', 1, true), 3);
+});

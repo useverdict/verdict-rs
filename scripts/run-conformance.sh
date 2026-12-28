@@ -11,13 +11,13 @@ case "$MODE" in
 esac
 
 ORACLE_VERSION="0.2.0"
-CONFORMANCE_VERSION="0.2.0"
+CONFORMANCE_VERSION="0.2.1"
 
 ORACLE_URL="https://registry.npmjs.org/@useverdict/oracle/-/oracle-${ORACLE_VERSION}.tgz"
 ORACLE_SHA512="14ec0be15d08336ae3533fa041d1b26b0ac5c801802784f8d9fb749152af225cc14cbc302dc0ebfa8e6d545c5b5604bf12618341b7ba81334293aaec7e2bb00b"
 
 CONFORMANCE_URL="https://registry.npmjs.org/@useverdict/conformance/-/conformance-${CONFORMANCE_VERSION}.tgz"
-CONFORMANCE_SHA512="637a8b4f41d01ca8fbc52a93c68049af7307d183fe30c350da845e58afd28c65b39611eebc7ba32aff6d32d3c6b364ba050b957025e867476f071dccd51817bc"
+CONFORMANCE_SHA512="469d97057166e33f85a4f316ab8a029d530a21dfd8bab0f1756ec2a25c96768c1bc8bbf52d15e1f1b66b9e505fff4e2e6b65547eb18bf901f3ab892c8bd9c65a"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE_DIR="${RUNNER_TEMP:-$REPO_ROOT/target}/verdict-conformance-${CONFORMANCE_VERSION}"
@@ -39,6 +39,14 @@ verify_sha512() {
   fi
 }
 
+run_campaigns() {
+  # The PR reporter compares smoke artifacts from both branches.
+  if [[ "$MODE" == full && -n "${CONFORMANCE_REPORT_DIR:-}" ]]; then
+    node scripts/run-conformance.mjs smoke
+  fi
+  exec node scripts/run-conformance.mjs "$MODE"
+}
+
 cd "$REPO_ROOT"
 cargo build --locked --package conformance-worker
 export CONFORMANCE_WORKER_BIN="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/conformance-worker"
@@ -50,7 +58,7 @@ if [[ "$VERDICT_CONFORMANCE_BIN" != "$CLI_BIN" ]]; then
   export VERDICT_CONFORMANCE_BIN="$cli_path"
   if [[ -f "$(dirname "$cli_path")/index.js" ]]; then
     export CONFORMANCE_MODULE="$(dirname "$cli_path")/index.js"
-    exec node scripts/run-conformance.mjs "$MODE"
+    run_campaigns
   fi
 fi
 
@@ -78,4 +86,4 @@ if [[ ! -x "$CLI_BIN" || ! -f "$INSTALL_STAMP" ]]; then
 fi
 
 export CONFORMANCE_MODULE="$CACHE_DIR/node_modules/@useverdict/conformance/dist/index.js"
-exec node scripts/run-conformance.mjs "$MODE"
+run_campaigns
