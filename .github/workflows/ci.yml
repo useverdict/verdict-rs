@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -50,4 +50,15 @@ jobs:
       - name: Test conformance baseline checks
         run: node --test scripts/conformance-report.test.mjs
       - name: Run conformance
-        run: scripts/run-conformance.sh full
+        run: |
+          scripts/run-conformance.sh smoke
+          scripts/run-conformance.sh full
+        env:
+          CONFORMANCE_REPORT_DIR: ${{ runner.temp }}/conformance-report
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: conformance-report
+          path: ${{ runner.temp }}/conformance-report/*.json
+          if-no-files-found: error

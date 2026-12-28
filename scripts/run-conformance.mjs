@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkGatedScore, checkScore, negativeScore, readGatedSummary } from './conformance-report.mjs';
+import { buildConformanceReport, summarizeBaseline, renderJobSummary, checkGatedScore, checkScore, negativeScore, readGatedSummary } from './conformance-report.mjs';
 
 const { VERDICT_CONFORMANCE_BIN: cli, CONFORMANCE_WORKER_BIN: worker,
   CONFORMANCE_OUT_DIR: outDir, CONFORMANCE_REPORT_DIR: reportDir } = process.env;
@@ -16,7 +16,20 @@ const {targets} = JSON.parse(readFileSync(manifestPath));
 const {readBaseline, scenarios, generateNegativeCase, createNegativeWorker} =
   await import(pathToFileURL(process.env.CONFORMANCE_MODULE));
 const baseline = readBaseline(baselinePath);
-const report = {};
+const started = performance.now();
+let suiteStarted = started;
+const results = new Map();
+
+function recordTarget(id, target, requested, score) {
+  const suite = results.get(id) ?? {
+    id, label: id, requested, completed: requested, targets: [],
+    fatal: false, exitCode: 0, diagnostics: [], elapsedMs: 0,
+  };
+  assert.equal(suite.requested, requested);
+  suite.targets.push({...score, suiteId: id, suiteLabel: id, target, requested, completed: requested});
+  suite.elapsedMs = performance.now() - suiteStarted;
+  results.set(id, suite);
+}
 const expected = new Set();
 const observed = new Set();
 
@@ -39,10 +52,8 @@ function recordNegative(seed, score) {
   observed.add(id);
   const signature = 'unsupported_capability';
   checkScore(id, score, expected.has(id) ? signature : null);
-  const total = report[target] ??= {passed: 0, failed: 0, signatures: {}};
-  total.passed += score.passed;
-  total.failed += score.failed;
-  if (score.failed) total.signatures[signature] = total.failed;
+  // Only an exact, previously validated baseline error can be counted as skipped.
+  return score.failed;
 }
 
 function invoke(args) {
@@ -61,6 +72,7 @@ function workerArg(name, flags) {
 
 // The CLI counts every ok response as a pass, even when rejected is false.
 async function runNegative() {
+  suiteStarted = performance.now();
   const client = createNegativeWorker({
     name: 'rust-negative', executable: worker, args: ['--negative-stdio'],
   });
@@ -70,20 +82,25 @@ async function runNegative() {
       ['neg-5', 'excess-arity'], ['neg-20', 'zero-arity'], ['neg-38', 'bigint-entity'],
     ]);
     for (const seed of mutations.keys()) seeds.add(seed);
+    let skipped = 0;
     for (const seed of seeds) {
       const request = generateNegativeCase(seed);
       if (mutations.has(seed)) {
         assert.equal(request.mutation, mutations.get(seed), seed);
       }
       const response = await client.evaluate(request, 5000);
-      recordNegative(seed, negativeScore(response));
+      skipped += recordNegative(seed, negativeScore(response));
     }
+    recordTarget('negative', 'rust-negative', seeds.size, {
+      passed: seeds.size - skipped, failed: 0, skipped, signatures: {},
+    });
   } finally {
     await client.close();
   }
 }
 
 function runGated(suite, active) {
+  suiteStarted = performance.now();
   const args = [suite.split('-')[0], '--baseline', baselinePath, '--manifest', manifestPath];
   const isScenarioSuite = suite.startsWith('scenarios-');
   const dialect = active[0].dialect;
@@ -106,7 +123,9 @@ function runGated(suite, active) {
     if (isScenarioSuite) assert.equal(requested, minimum);
     const matches = baseline.filter(e => e.suite === suite && e.target === target);
     checkGatedScore(target, score, requested, matches.length, summary.skipped[target]);
-    report[isScenarioSuite ? suite + '/' + target : target] = score;
+    const id = capability.startsWith('aot-') ? suite + '-aot' : suite;
+    recordTarget(id, target, requested, score);
+    results.get(id).replayedSeeds = requested - minimum;
   }
 }
 
@@ -135,6 +154,16 @@ for (const entry of baseline) {
   if (mode === 'full' && local) {
     assert.ok(observed.has(key(entry.target, entry.suite, entry.seed_or_scenario)), entry.seed_or_scenario);
   }
+}
+const campaigns = [...results.values()];
+const report = buildConformanceReport({
+  mode, headSha: process.env.GITHUB_SHA,
+  prNumber: Number(/^refs\/pull\/(\d+)\//.exec(process.env.GITHUB_REF ?? '')?.[1]) || null,
+  elapsedMs: performance.now() - started,
+  suites: campaigns, ...summarizeBaseline(campaigns, baseline),
+});
+if (process.env.GITHUB_STEP_SUMMARY) {
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, renderJobSummary(report) + '\n');
 }
 console.log(JSON.stringify(report, null, 2));
 if (reportDir) {
