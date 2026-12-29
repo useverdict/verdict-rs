@@ -62,10 +62,23 @@ fn main() -> io::Result<()> {
     };
     let mut output = io::stdout().lock();
     let mut responses = Vec::new();
+    let mut shared = Vec::new();
     for line in io::stdin().lock().split(b'\n') {
-        let response = evaluate(&line?, negative, batch || args.len() > 1);
+        let line = line?;
+        let response = evaluate(
+            &line,
+            negative,
+            if batch {
+                "specialized"
+            } else if args.len() > 1 {
+                "inline"
+            } else {
+                "dynamic"
+            },
+        );
         if batch {
             responses.push(response);
+            shared.push(evaluate(&line, false, "shared"));
         } else {
             send(&mut output, &response)?;
         }
@@ -73,7 +86,11 @@ fn main() -> io::Result<()> {
     if batch {
         let modes = ["specialized", "shared"].map(|mode| Batch {
             mode,
-            responses: &responses,
+            responses: if mode == "shared" {
+                &shared
+            } else {
+                &responses
+            },
         });
         send(&mut output, &modes)?;
     }
@@ -93,11 +110,11 @@ fn send(output: &mut impl Write, response: &impl Serialize) -> io::Result<()> {
     output.flush()
 }
 
-fn evaluate(line: &[u8], negative: bool, deferred: bool) -> Value {
+fn evaluate(line: &[u8], negative: bool, mode: &str) -> Value {
     let result = if negative {
         validate(line)
     } else {
-        run(line, deferred)
+        run(line, mode)
     };
     result.unwrap_or_else(|| {
         let id=serde_json::from_slice::<RequestId>(line).map(|request| request.id).unwrap_or_default();
@@ -127,7 +144,7 @@ fn validate(line: &[u8]) -> Option<Value> {
     Some(json!({"id":request.id,"ok":true,"rejected":!accepted}))
 }
 
-fn run(line: &[u8], deferred: bool) -> Option<Value> {
+fn run(line: &[u8], mode: &str) -> Option<Value> {
     let request = serde_json::from_slice::<WorkerRequest>(line).ok()?;
     if request.id.is_empty()
         || request.bundle.requests.iter().any(|entry| {
@@ -146,12 +163,29 @@ fn run(line: &[u8], deferred: bool) -> Option<Value> {
         .as_array()
         .is_some_and(|caps| caps.iter().any(|cap| cap == "core-mapped-sqlite"));
     let id = request.id;
-    if deferred || !(bundle["level"] == "deductive" || sqlite) {
+    if !(bundle["level"] == "deductive"
+        || sqlite
+        || bundle["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|v| v == "core-mapped-pg")))
+    {
         return Some(
             json!({"id":id,"ok":false,"error":{"code":"UNSUPPORTED_CAPABILITY","message":"UNIMPLEMENTED_SLICE4"}}),
         );
     }
-    Some(match runtime::evaluate(bundle) {
+    if mode == "inline"
+        && useverdict::language::compile(bundle["renderedPolicyVd"].as_str()?)
+            .ok()
+            .is_some_and(|p| {
+                p.profile.as_deref() == Some("general")
+                    || !p.definitions.contains_key(&("allow".into(), 3))
+            })
+    {
+        return Some(
+            json!({"id":id,"ok":false,"error":{"code":"UNSUPPORTED_CAPABILITY","message":"sqlgen requires the authorization profile"}}),
+        );
+    }
+    Some(match runtime::evaluate(bundle, mode) {
         Ok(requests) => json!({"id":id,"ok":true,"requests":requests}),
         Err(message) => {
             json!({"id":id,"ok":false,"error":{"code":"EVALUATION_ERROR","message":message}})

@@ -33,6 +33,7 @@ impl Inputs {
             outer: BTreeMap::new(),
             traversal: None,
             correlated: false,
+            shared_action: false,
         }
     }
 }
@@ -58,6 +59,7 @@ struct Shape {
     outer: BTreeMap<usize, (String, String)>,
     traversal: Option<String>,
     correlated: bool,
+    shared_action: bool,
 }
 
 impl Shape {
@@ -100,6 +102,7 @@ impl Shape {
             outer: request.outer.clone(),
             traversal: request.traversal.clone(),
             correlated: request.correlated,
+            shared_action: request.shared_action,
         }
     }
 }
@@ -111,21 +114,75 @@ struct Template {
 }
 #[derive(Clone)]
 pub struct GeneralClient {
-    program: Arc<Program>,
+    pub(crate) program: Arc<Program>,
+    shared: bool,
+    frozen: bool,
     cache: Arc<Mutex<BTreeMap<Shape, Template>>>,
 }
 impl GeneralClient {
     pub fn new(source: &str) -> Result<Self, String> {
         let program = crate::language::compile(source)?;
-        if program.database.as_deref().is_some_and(|db| db != "sqlite") {
-            return Err("Expected a SQLite policy".into());
-        }
+
         Ok(Self {
             program: Arc::new(program),
+            shared: false,
+            frozen: false,
             cache: Default::default(),
         })
     }
 
+    pub fn postgres(source: &str) -> Result<Self, String> {
+        let mut client = Self::new(source)?;
+        if client.program.database.as_deref() == Some("sqlite") {
+            return Err("Expected a PostgreSQL policy".into());
+        }
+        Arc::make_mut(&mut client.program).database = Some("postgres".into());
+        Ok(client)
+    }
+    fn profile(&self) -> plan::DialectProfile {
+        if self.program.database.as_deref() == Some("postgres") {
+            plan::DialectProfile::POSTGRES
+        } else {
+            plan::DialectProfile::SQLITE
+        }
+    }
+    fn emit(&self, plan: &plan::SqlPlan) -> String {
+        if self.profile().array_scans {
+            crate::postgres::emit(plan)
+        } else {
+            sqlite::emit(plan)
+        }
+    }
+    /// Substitute a verified host row for a direct mapped primary-key scan.
+    pub fn elide_root(
+        &self,
+        plan: &mut plan::SqlPlan,
+        table: &str,
+        column: Column<'_>,
+    ) -> Result<(), String> {
+        crate::root::elide(&self.program, plan, table, column)
+    }
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+    pub fn uses_uuid(&self, ty: &str) -> bool {
+        let mut found = false;
+        for (m, t) in self
+            .program
+            .definitions
+            .values()
+            .flat_map(|d| &d.mappings)
+            .flat_map(|m| m.types.iter().zip(&m.columns))
+        {
+            if m == ty && !t.0.is_empty() {
+                if t.1 != "uuid" {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found && self.profile().array_scans
+    }
     /// Cache only the shape and symbolic input locations. Rebind all data on each call.
     pub fn prepare(&self, request: &Request) -> Result<Statement, String> {
         self.prepare_scope(request, Scope::Full)
@@ -133,6 +190,14 @@ impl GeneralClient {
 
     fn prepare_scope(&self, request: &Request, scope: Scope) -> Result<Statement, String> {
         self.validate_inputs(request)?;
+        let mut shared_request;
+        let request = if self.shared && request.predicate == "authorize" {
+            shared_request = request.clone();
+            shared_request.shared_action = true;
+            &shared_request
+        } else {
+            request
+        };
         let key = Shape::new(&self.program, request, scope);
         let cached = self
             .cache
@@ -143,6 +208,9 @@ impl GeneralClient {
         let template = match cached {
             Some(template) => template,
             None => {
+                if self.frozen {
+                    return Err("Missing precompiled statement".into());
+                }
                 let filtered;
                 let program = match &key.scope {
                     Scope::Full => self.program.as_ref(),
@@ -151,9 +219,9 @@ impl GeneralClient {
                         &filtered
                     }
                 };
-                let plan = plan::build(program, request, plan::DialectProfile::SQLITE)?;
+                let plan = plan::build(program, request, self.profile())?;
                 let template = Template {
-                    sql: sqlite::emit(&plan),
+                    sql: self.emit(&plan),
                     columns: plan.columns,
                     origins: plan.origins,
                 };
@@ -380,6 +448,19 @@ impl AuthorizationClient {
     pub fn new(source: &str) -> Result<Self, String> {
         Ok(Self(GeneralClient::new(source)?))
     }
+    pub fn postgres(source: &str) -> Result<Self, String> {
+        Ok(Self(GeneralClient::postgres(source)?))
+    }
+    /// Prevent surprises at execution time when the catalog was prepared ahead of time.
+    pub fn freeze(mut self) -> Self {
+        self.0.frozen = true;
+        self
+    }
+    pub fn shared(mut self) -> Self {
+        self.0.shared = true;
+        self.0.cache = Default::default();
+        self
+    }
     pub fn general(&self) -> &GeneralClient {
         &self.0
     }
@@ -456,6 +537,13 @@ pub struct Column<'a> {
     pub ty: &'a str,
 }
 impl Sql<'_> {
+    fn collation(&self) -> &str {
+        if self.0.0.profile().array_scans {
+            r#" COLLATE "C""#
+        } else {
+            " COLLATE BINARY"
+        }
+    }
     pub fn authorized_ids(
         &self,
         actor: GroundTerm,
@@ -483,10 +571,12 @@ impl Sql<'_> {
     ) -> Result<Statement, String> {
         if !correlated {
             let mut stmt = self.authorized_ids(actor, action, resource.ty, inputs)?;
-            let collation = if matches!(resource.ty, "int" | "boolean") {
+            let collation = if self.0.0.uses_uuid(resource.ty) && !stmt.params.is_empty() {
+                "::uuid"
+            } else if matches!(resource.ty, "int" | "boolean") {
                 ""
             } else {
-                " COLLATE BINARY"
+                self.collation()
             };
             stmt.sql = format!(
                 "{}.{}{collation} IN ({})",
@@ -533,10 +623,10 @@ impl Sql<'_> {
             .insert(2, (resource.alias.into(), resource.name.into()));
         request.correlated = true;
         self.0.0.validate_inputs(&request)?;
-        let mut plan = plan::build(&self.0.0.program, &request, plan::DialectProfile::SQLITE)?;
+        let mut plan = plan::build(&self.0.0.program, &request, self.0.0.profile())?;
         crate::root::elide(&self.0.0.program, &mut plan, table, resource)?;
         Ok(Statement {
-            sql: format!("({})", sqlite::emit(&plan)),
+            sql: format!("({})", self.0.0.emit(&plan)),
             params: plan.params,
             columns: plan.columns,
         })
@@ -590,9 +680,14 @@ impl Sql<'_> {
         let mut stmt = self.offset_statement(&request, offset)?;
         let operand = |c: Column<'_>| {
             format!(
-                "{}.{} COLLATE BINARY",
+                "{}.{}{}",
                 sqlite::quote(c.alias),
-                sqlite::quote(c.name)
+                sqlite::quote(c.name),
+                if matches!(c.ty, "int" | "boolean") {
+                    ""
+                } else {
+                    self.collation()
+                }
             )
         };
         stmt.sql = format!(
@@ -656,7 +751,7 @@ impl Sql<'_> {
         let mut plan = plan::build_scoped(
             &self.0.0.program,
             request,
-            plan::DialectProfile::SQLITE,
+            self.0.0.profile(),
             offset * 65536,
         )?;
         if plan.params.len() + offset > 32766 {
@@ -664,7 +759,7 @@ impl Sql<'_> {
         }
         plan.offset_binds(offset);
         Ok(Statement {
-            sql: sqlite::emit(&plan),
+            sql: self.0.0.emit(&plan),
             params: plan.params,
             columns: plan.columns,
         })

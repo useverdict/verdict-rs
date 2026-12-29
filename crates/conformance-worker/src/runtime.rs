@@ -1,3 +1,5 @@
+#[path = "pg.rs"]
+mod pg;
 use conformance_worker::{OperationOutput, Telemetry};
 use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
@@ -38,6 +40,7 @@ fn wire(v: &GroundTerm) -> Json {
         }
         GroundTerm::Constant(Value::Int64(n)) => json!({"kind":"int","value":n.to_string()}),
         GroundTerm::Constant(Value::String(s)) => json!({"kind":"string","value":s}),
+        GroundTerm::Constant(Value::Array(_)) => unreachable!(),
         GroundTerm::Constant(Value::Boolean(b)) => json!({"kind":"bool","value":b}),
     }
 }
@@ -123,11 +126,42 @@ fn provision(db: &Connection, bundle: &Json) -> Result<(), String> {
     Ok(())
 }
 
-pub fn evaluate(bundle: &Json) -> Result<Vec<Json>, String> {
-    let client = AuthorizationClient::new(text(&bundle["renderedPolicyVd"])?)?;
-    let db = Connection::open_in_memory().map_err(|e| e.to_string())?;
-    provision(&db, bundle)?;
-    client.general().verify_tables(&db)?;
+pub fn evaluate(bundle: &Json, mode: &str) -> Result<Vec<Json>, String> {
+    let policy = text(&bundle["renderedPolicyVd"])?;
+    let client = match mode {
+        "shared" | "specialized" => {
+            let selection = if mode == "shared" {
+                useverdict_build::ModeSelection::Shared
+            } else {
+                useverdict_build::ModeSelection::Specialized
+            };
+            useverdict_build::compile_catalog(policy, selection, |client| {
+                evaluate_requests(bundle, client, &mut Database::Prepare, false)?;
+                Ok(())
+            })?
+        }
+        _ => AuthorizationClient::new(policy)?,
+    };
+    let mut db = if bundle["level"] == "deductive"
+        || bundle["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|v| v == "core-mapped-sqlite"))
+    {
+        let db = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        provision(&db, bundle)?;
+        client.general().verify_tables(&db)?;
+        Database::SQLite(db)
+    } else {
+        Database::Postgres(Box::new(pg::Pg::open(bundle, &client)?))
+    };
+    evaluate_requests(bundle, &client, &mut db, mode == "inline")
+}
+fn evaluate_requests(
+    bundle: &Json,
+    client: &AuthorizationClient,
+    db: &mut Database,
+    inline: bool,
+) -> Result<Vec<Json>, String> {
     let mut requests = vec![];
     for request in array(&bundle["requests"])? {
         let inputs = Inputs {
@@ -145,8 +179,9 @@ pub fn evaluate(bundle: &Json) -> Result<Vec<Json>, String> {
         let mut operations = vec![];
         for op in array(&request["operations"])? {
             let mut runner = Runner {
-                client: &client,
-                db: &db,
+                client,
+                inline,
+                db,
                 inputs: &inputs,
                 sql: vec![],
                 params: 0,
@@ -171,18 +206,31 @@ pub fn evaluate(bundle: &Json) -> Result<Vec<Json>, String> {
     Ok(requests)
 }
 
+enum Database {
+    Prepare,
+    SQLite(Connection),
+    Postgres(Box<pg::Pg>),
+}
 struct Runner<'a> {
     client: &'a AuthorizationClient,
-    db: &'a Connection,
+    inline: bool,
+    db: &'a mut Database,
     inputs: &'a Inputs,
     sql: Vec<String>,
     params: usize,
-    explain: Vec<String>,
+    explain: Vec<Json>,
 }
 impl Runner<'_> {
     fn run(&mut self, stmt: &Statement) -> Result<Vec<Vec<Value>>, String> {
-        let rows = stmt.execute(self.db)?;
-        self.explain.extend(stmt.explain(self.db)?);
+        let rows = match self.db {
+            Database::Prepare => return Ok(vec![]),
+            Database::SQLite(db) => {
+                self.explain
+                    .extend(stmt.explain(db)?.into_iter().map(Json::String));
+                stmt.execute(db)?
+            }
+            Database::Postgres(db) => db.run(stmt, &mut self.explain)?,
+        };
         self.params += stmt.params.len();
         self.sql.push(stmt.sql.clone());
         Ok(rows)
@@ -228,7 +276,7 @@ impl Runner<'_> {
             let mut steps = stmt.witness(&rows)?.unwrap_or_default();
             // The wire certificate accepts only positive atom derivations.
             // A true goal requiring a guard has no positive certificate.
-            if !steps.is_empty() {
+            if !steps.is_empty() || matches!(self.db, Database::Prepare) {
                 let positive = self
                     .client
                     .general()
@@ -252,7 +300,7 @@ impl Runner<'_> {
                 .authorize(actor, action, term(&op["resource"])?, self.inputs)?;
             let rows = self.run(&stmt)?;
             return Ok(
-                json!({"kind":"boolean","value":matches!(rows.first().and_then(|r|r.first()),Some(Value::Int64(1)))}),
+                json!({"kind":"boolean","value":matches!(rows.first().and_then(|r|r.first()),Some(Value::Int64(1)|Value::Boolean(true)))}),
             );
         }
         if kind == "filter" {
@@ -307,6 +355,8 @@ impl Runner<'_> {
                 .or_default()
                 .push((a, r));
         }
+        let pg = self.client.general().program().database.as_deref() == Some("postgres");
+        let bind = if pg { "$" } else { "?" };
         let mut tuples = vec![];
         for ((actor_ty, resource_ty), group) in groups {
             let actor = Column {
@@ -342,13 +392,29 @@ impl Runner<'_> {
                 if shared {
                     stmt.params.push(Value::String((*action).into()));
                     let slot = stmt.params.len();
+                    let operand = |name: &str, ty: &str| {
+                        if pg && self.client.general().uses_uuid(ty) {
+                            format!("c.{name}::uuid")
+                        } else if pg {
+                            format!(r#"c.{name} COLLATE "C""#)
+                        } else {
+                            format!("c.{name} COLLATE BINARY")
+                        }
+                    };
+                    let actor = operand("column1", &actor_ty);
+                    let resource = operand("column2", &resource_ty);
+                    let action = if pg {
+                        format!(r#"{bind}{slot} COLLATE "C""#)
+                    } else {
+                        format!("{bind}{slot} COLLATE BINARY")
+                    };
                     let predicate = if op["mode"] == "semi-join" {
                         format!(
-                            "(c.column1 COLLATE BINARY, c.column2 COLLATE BINARY) IN (SELECT actor,resource FROM authorized_pairs WHERE action = ?{slot} COLLATE BINARY)"
+                            "({actor}, {resource}) IN (SELECT actor,resource FROM authorized_pairs WHERE action = {action})"
                         )
                     } else {
                         format!(
-                            "EXISTS (SELECT 1 FROM authorized_pairs WHERE actor = c.column1 COLLATE BINARY AND resource = c.column2 COLLATE BINARY AND action = ?{slot} COLLATE BINARY)"
+                            "EXISTS (SELECT 1 FROM authorized_pairs WHERE actor = {actor} AND resource = {resource} AND action = {action})"
                         )
                     };
                     projections.push(predicate);
@@ -379,11 +445,12 @@ impl Runner<'_> {
             let mut rows = vec![];
             for (a, r) in group {
                 let start = stmt.params.len() + 1;
-                rows.push(format!("(?{start}, ?{})", start + 1));
+                rows.push(format!("({bind}{start}, {bind}{})", start + 1));
                 stmt.params.extend([a.value(), r.value()]);
             }
+            let columns = if pg { "(column1,column2)" } else { "" };
             stmt.sql = format!(
-                "{prefix}SELECT {} FROM (VALUES {}) AS c",
+                "{prefix}SELECT {} FROM (VALUES {}) AS c{columns}",
                 projections.join(", "),
                 rows.join(", ")
             );
@@ -395,7 +462,20 @@ impl Runner<'_> {
     }
 
     fn fragment(&mut self, op: &Json, actor: GroundTerm, action: &str) -> Result<Json, String> {
+        let pg = self.client.general().program().database.as_deref() == Some("postgres");
+        let bind = if pg { "$" } else { "?" };
         let domain = terms(&op["candidateDomain"])?;
+        if self.inline
+            && self
+                .client
+                .general()
+                .program()
+                .definitions
+                .values()
+                .any(|d| d.context)
+        {
+            return Ok(json!({"kind":"unsupported","reason":"context-relation"}));
+        }
         let mut values = vec![];
         for (ty, group) in groups(&domain) {
             let mut stmt = if op["kind"] == "sql.enumerate" {
@@ -406,7 +486,14 @@ impl Runner<'_> {
                     self.client
                         .sql()
                         .authorized_ids(actor.clone(), action, ty, self.inputs)?;
-                ids.sql = format!("c.column1 IN ({})", ids.sql);
+                let cast = if pg && self.client.general().uses_uuid(ty) && !ids.params.is_empty() {
+                    "::uuid"
+                } else if pg && !matches!(ty, "int" | "boolean") {
+                    r#" COLLATE "C""#
+                } else {
+                    ""
+                };
+                ids.sql = format!("c.column1{cast} IN ({})", ids.sql);
                 ids
             } else {
                 self.client.sql().is_authorized(
@@ -421,14 +508,83 @@ impl Runner<'_> {
                     op["correlated"] == true,
                 )?
             };
+            if self.inline {
+                let mut params = vec![actor.value()];
+                let mut extras = String::new();
+                for (name, value) in &self.inputs.globals {
+                    params.push(value.value());
+                    extras.push_str(&format!(", {name} => ${}", params.len()));
+                }
+                let action = action.replace('\'', "''");
+                let marker = if op["kind"] == "sql.enumerate" {
+                    format!(
+                        "c.column1 {} IN (verdict.authorized_ids({}($1), '{action}', {ty}{extras}))",
+                        if self.client.general().uses_uuid(ty) && !stmt.params.is_empty() {
+                            "::uuid"
+                        } else {
+                            ""
+                        },
+                        actor.type_name()
+                    )
+                } else {
+                    if op["correlated"] == true {
+                        extras.push_str(", correlated => true");
+                    }
+                    format!(
+                        "verdict.is_authorized({}($1), '{action}', {ty}(c.column1){extras})",
+                        actor.type_name()
+                    )
+                };
+                let slots = (params.len() + 1..=params.len() + group.len())
+                    .map(|n| format!("(${n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                params.extend(group.iter().map(GroundTerm::value));
+                let template =
+                    format!("SELECT c.column1 FROM (VALUES {slots}) AS c(column1) WHERE {marker}");
+                let sql =
+                    useverdict_build::sqlgen::expand(self.client, &template, &BTreeMap::new())?;
+                let mut used = BTreeSet::new();
+                let tokens = useverdict::source::tokenize(&sql)?;
+                for token in &tokens {
+                    if let Some(n) = token
+                        .strip_prefix('$')
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        used.insert(n);
+                    }
+                }
+                let mut compact = String::new();
+                let mut last = 0;
+                for token in tokens {
+                    if let Some(n) = token
+                        .strip_prefix('$')
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        let pos = token.as_ptr() as usize - sql.as_ptr() as usize;
+                        compact.push_str(&sql[last..pos]);
+                        compact.push_str(&format!("${}", used.range(..=n).count()));
+                        last = pos + token.len();
+                    }
+                }
+                compact.push_str(&sql[last..]);
+                stmt.sql = compact;
+                stmt.params = used.into_iter().map(|n| params[n - 1].clone()).collect();
+                stmt.columns = vec![ty.into()];
+                for raw in self.run(&stmt)? {
+                    values.push(stmt.decode(&raw)?);
+                }
+                continue;
+            }
             let first = stmt.params.len() + 1;
             let slots = (first..first + group.len())
-                .map(|i| format!("(?{i})"))
+                .map(|i| format!("({bind}{i})"))
                 .collect::<Vec<_>>()
                 .join(", ");
             stmt.params.extend(group.iter().map(GroundTerm::value));
+            let columns = if pg { "(column1)" } else { "" };
             stmt.sql = format!(
-                "SELECT c.column1 FROM (VALUES {slots}) AS c WHERE {}",
+                "SELECT c.column1 FROM (VALUES {slots}) AS c{columns} WHERE {}",
                 stmt.sql
             );
             stmt.columns = vec![ty.into()];
@@ -454,6 +610,7 @@ fn groups(values: &[GroundTerm]) -> BTreeMap<&str, Vec<GroundTerm>> {
 fn canonical(mut values: Vec<Vec<GroundTerm>>) -> Vec<Vec<Json>> {
     fn rank(v: &GroundTerm) -> u8 {
         match v {
+            GroundTerm::Constant(Value::Array(_)) => unreachable!(),
             GroundTerm::Constant(Value::Boolean(_)) => 0,
             GroundTerm::Constant(Value::Int64(_)) => 1,
             GroundTerm::Constant(Value::String(_)) => 2,

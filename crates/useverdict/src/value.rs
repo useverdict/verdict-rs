@@ -6,6 +6,50 @@ pub enum Value {
     String(String),
     Boolean(bool),
     Int64(i64),
+    /// Parallel input column for a batched statement.
+    Array(Vec<Value>),
+}
+
+#[cfg(feature = "chrono")]
+impl<T: chrono::TimeZone> ToVerdictTerm for chrono::DateTime<T> {
+    fn to_verdict_term(&self) -> GroundTerm {
+        GroundTerm::Constant(Value::Int64(self.timestamp_millis()))
+    }
+}
+#[cfg(feature = "time")]
+impl ToVerdictTerm for time::OffsetDateTime {
+    fn to_verdict_term(&self) -> GroundTerm {
+        GroundTerm::Constant(Value::Int64(
+            self.unix_timestamp_nanos().div_euclid(1_000_000) as i64,
+        ))
+    }
+}
+#[cfg(feature = "jiff")]
+impl ToVerdictTerm for jiff::Timestamp {
+    fn to_verdict_term(&self) -> GroundTerm {
+        GroundTerm::Constant(Value::Int64(self.as_millisecond()))
+    }
+}
+#[cfg(feature = "chrono")]
+impl FromVerdictTerm<'_> for chrono::DateTime<chrono::Utc> {
+    fn from_verdict_term(term: &GroundTerm) -> Result<Self, RowError> {
+        Self::from_timestamp_millis(i64::from_verdict_term(term)?)
+            .ok_or_else(|| RowError::new("Invalid timestamp"))
+    }
+}
+#[cfg(feature = "time")]
+impl FromVerdictTerm<'_> for time::OffsetDateTime {
+    fn from_verdict_term(term: &GroundTerm) -> Result<Self, RowError> {
+        Self::from_unix_timestamp_nanos(i128::from(i64::from_verdict_term(term)?) * 1_000_000)
+            .map_err(|e| RowError::new(e.to_string()))
+    }
+}
+#[cfg(feature = "jiff")]
+impl FromVerdictTerm<'_> for jiff::Timestamp {
+    fn from_verdict_term(term: &GroundTerm) -> Result<Self, RowError> {
+        Self::from_millisecond(i64::from_verdict_term(term)?)
+            .map_err(|e| RowError::new(e.to_string()))
+    }
 }
 
 /// A concrete argument with its scalar or entity type.
@@ -19,6 +63,7 @@ impl GroundTerm {
     /// Return the logical type, independent of the database's storage type.
     pub fn type_name(&self) -> &str {
         match self {
+            Self::Constant(Value::Array(_)) => "array",
             Self::Constant(Value::String(_)) => "string",
             Self::Constant(Value::Int64(_)) => "int",
             Self::Constant(Value::Boolean(_)) => "boolean",

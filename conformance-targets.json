@@ -32,13 +32,24 @@
     {
       "target": "rust-pg-inline",
       "dialect": "pg",
-      "skipped": 0,
+      "skipped": 14,
       "capabilities": {
         "inline-sql": "active",
         "aot-specialized": "active",
         "aot-shared": "active"
       },
-      "requireTelemetry": true
+      "requireTelemetry": true,
+      "skipReasons": [
+        "context-relation",
+        "mixed-storage-authorized-ids"
+      ],
+      "skipCodes": [
+        "UNSUPPORTED_CAPABILITY"
+      ],
+      "skipMessages": [
+        "sqlgen requires the authorization profile"
+      ],
+      "minVerifiedInlineOperations": 1
     },
     {
       "target": "rust-pg-aot-specialized",

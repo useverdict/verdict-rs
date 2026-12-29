@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/conformance-worker", "crates/useverdict", "crates/useverdict-macros"]
+members = ["crates/conformance-worker", "crates/useverdict", "crates/useverdict-macros","crates/useverdict-build"]
 resolver = "3"
 
 [workspace.package]

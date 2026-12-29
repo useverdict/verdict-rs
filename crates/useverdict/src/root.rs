@@ -98,7 +98,7 @@ fn replace(query: &mut Query, key: &str, table: &str, column: Column<'_>) {
         }
     }
 }
-fn redirect(e: &mut Expr, old: &str, new: &str) {
+pub(crate) fn redirect(e: &mut Expr, old: &str, new: &str) {
     match e {
         Expr::Column(alias, _) if alias == old => *alias = new.into(),
         Expr::Compare(a, _, b) => {
@@ -110,7 +110,27 @@ fn redirect(e: &mut Expr, old: &str, new: &str) {
                 redirect(item, old, new)
             }
         }
-        Expr::Not(e) | Expr::IsNull(e) | Expr::Collate(e) => redirect(e, old, new),
+        Expr::In(x, items) => {
+            redirect(x, old, new);
+            for item in items {
+                redirect(item, old, new)
+            }
+        }
+        Expr::JsonArray(items) | Expr::JsonConcat(items) => {
+            for item in items {
+                redirect(item, old, new)
+            }
+        }
+        Expr::ProofAppend(a, b) | Expr::ProofContains(a, b) => {
+            redirect(a, old, new);
+            redirect(b, old, new)
+        }
+        Expr::Native(e, _)
+        | Expr::Epoch(e, _)
+        | Expr::Cast(e, _)
+        | Expr::Not(e)
+        | Expr::IsNull(e)
+        | Expr::Collate(e) => redirect(e, old, new),
         _ => (),
     }
 }

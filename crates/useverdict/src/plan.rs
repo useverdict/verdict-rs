@@ -6,14 +6,21 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DialectProfile {
     pub native_layouts: bool,
+    pub array_scans: bool,
     pub preserve_text_collation: bool,
     pub max_compound_terms: usize,
     pub max_storage_variants: usize,
     pub mutual_recursion: bool,
 }
 impl DialectProfile {
+    pub const POSTGRES: Self = Self {
+        array_scans: true,
+        max_compound_terms: usize::MAX,
+        ..Self::SQLITE
+    };
     pub const SQLITE: Self = Self {
         native_layouts: true,
+        array_scans: false,
         preserve_text_collation: true,
         max_compound_terms: 500,
         max_storage_variants: 8,
@@ -45,6 +52,7 @@ pub struct Request {
     pub outer: BTreeMap<usize, (String, String)>,
     pub traversal: Option<String>,
     pub correlated: bool,
+    pub shared_action: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,6 +61,8 @@ pub enum Origin {
     Global(String),
     Context(usize, usize),
     Candidate(usize),
+    Candidates,
+    ContextColumn(Vec<usize>, usize),
 }
 impl Origin {
     pub fn resolve(&self, request: &Request) -> Option<Value> {
@@ -63,6 +73,14 @@ impl Origin {
             },
             Self::Global(key) => Some(request.globals.get(key)?.value()),
             Self::Context(i, j) => Some(request.context.get(*i)?.1.get(*j)?.value()),
+            Self::Candidates => Some(Value::Array(
+                request.candidates.iter().map(GroundTerm::value).collect(),
+            )),
+            Self::ContextColumn(rows, j) => Some(Value::Array(
+                rows.iter()
+                    .map(|i| request.context.get(*i)?.1.get(*j).map(GroundTerm::value))
+                    .collect::<Option<_>>()?,
+            )),
             Self::Candidate(i) => Some(request.candidates.get(*i)?.value()),
         }
     }
@@ -108,6 +126,8 @@ pub enum Source {
     Table(String),
     Derived(Box<Query>),
     JsonEach(Expr),
+    Unnest(Vec<Expr>),
+    Lateral(Box<Query>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Comparison {
@@ -128,6 +148,10 @@ pub enum Storage {
 pub enum Expr {
     Column(String, String),
     Bind(usize),
+    TypedBind(usize, String, bool),
+    Native(Box<Expr>, String),
+    Boolean(bool),
+    Epoch(Box<Expr>, bool),
     Text(String),
     Integer(i64),
     Null,
@@ -198,6 +222,42 @@ impl SelectBlock {
     }
 }
 
+/// Correlate each recursive step with a single work-table row.
+fn recursive_body(mut arms: Vec<Query>, name: &str) -> Query {
+    let mut steps = Vec::new();
+    arms.retain_mut(|arm| {
+        let Query::Select(block) = arm else {
+            return true;
+        };
+        let Some(i) = block
+            .from
+            .iter()
+            .position(|j| matches!(&j.source,Source::Table(t) if t==name))
+        else {
+            return true;
+        };
+        let alias = block.from.remove(i).alias;
+        for (expr, _) in &mut block.projection {
+            crate::root::redirect(expr, &alias, "verdict_current");
+        }
+        for expr in &mut block.tests {
+            crate::root::redirect(expr, &alias, "verdict_current");
+        }
+        steps.push(arm.clone());
+        false
+    });
+    if steps.is_empty() {
+        return compound(arms, false);
+    }
+    let mut hop = SelectBlock::default();
+    hop.join(Source::Table(name.into()), "verdict_current".into());
+    hop.join(
+        Source::Lateral(Box::new(compound(steps, true))),
+        "verdict_step".into(),
+    );
+    hop.project(Expr::Column("verdict_step".into(), "*".into()), "");
+    compound(vec![compound(arms, false), Query::Select(hop)], false)
+}
 fn compound(mut arms: Vec<Query>, all: bool) -> Query {
     match arms.len() {
         0 => Query::Select(SelectBlock {
@@ -235,7 +295,24 @@ impl Slot {
         if !compatible(self.ty(), other.ty()) {
             return Expr::False;
         }
-        let value = if self.ty() == "int" || self.ty() == "boolean" {
+        if let Expr::Native(_, storage) = &other.value {
+            if !matches!(self.value, Expr::Native(..)) && !self.ty().is_empty() {
+                return Expr::Native(Box::new(self.value.clone()), storage.clone())
+                    .eq(other.value.clone());
+            }
+        }
+        if let Expr::Native(left, storage) = &self.value {
+            let right = if matches!(other.value, Expr::Native(..)) {
+                other.value.clone()
+            } else {
+                Expr::Native(Box::new(other.value.clone()), storage.clone())
+            };
+            return Expr::Native(left.clone(), storage.clone()).eq(right);
+        }
+        let value = if self.ty() == "int"
+            || self.ty() == "boolean"
+            || matches!(other.value, Expr::Native(..))
+        {
             self.value.clone()
         } else {
             self.value.clone().collate()
@@ -305,7 +382,7 @@ fn comparison(op: &str) -> Result<Comparison, String> {
 fn literal(ty: &str, value: &str) -> Result<Slot, String> {
     let expr = match ty {
         "int" => Expr::Integer(value.parse::<i64>().map_err(|_| "Invalid integer")?),
-        "boolean" => Expr::Integer(i64::from(value == "true")),
+        "boolean" => Expr::Boolean(value == "true"),
         "null" => Expr::Null,
         _ => Expr::Text(value.into()),
     };
@@ -319,6 +396,8 @@ type Arm = (SelectBlock, Vec<Slot>, Vec<Expr>, Option<Expr>);
 #[derive(Clone)]
 struct Layout {
     types: Vec<String>,
+    uuid: Vec<bool>,
+    pg: bool,
     live: Vec<bool>,
     proof: bool,
     path: bool,
@@ -357,7 +436,14 @@ impl Layout {
                 } else {
                     Expr::Text(ty.clone())
                 },
-                value: Expr::col(alias, &format!("t{i}_value")),
+                value: if self.uuid[i] {
+                    Expr::Native(
+                        Box::new(Expr::col(alias, &format!("t{i}_value"))),
+                        "uuid".into(),
+                    )
+                } else {
+                    Expr::col(alias, &format!("t{i}_value"))
+                },
             })
             .collect()
     }
@@ -369,7 +455,17 @@ impl Layout {
             if self.types[i].is_empty() {
                 block.project(slot.tag.clone(), &format!("t{i}_tag"));
             }
-            block.project(slot.value.clone(), &format!("t{i}_value"));
+            let mut value = slot.value.clone();
+            if self.uuid[i] && !matches!(value, Expr::Native(..)) {
+                value = Expr::Native(Box::new(value), "uuid".into());
+            }
+            if self.pg && !self.uuid[i] && matches!(value, Expr::Native(..)) {
+                value = Expr::Cast(Box::new(value), Storage::Text);
+            }
+            if self.pg && self.types[i].is_empty() && matches!(slot.ty(), "boolean" | "int") {
+                value = Expr::Cast(Box::new(value), Storage::Text);
+            }
+            block.project(value, &format!("t{i}_value"));
         }
         if block.projection.is_empty() {
             block.project(Expr::Integer(1), "unit");
@@ -439,6 +535,23 @@ impl Planner<'_> {
             }
         }
     }
+    fn uuid_type(&self, ty: &str) -> bool {
+        if !self.profile.array_scans || !concrete(ty) || primitive(ty) {
+            return false;
+        }
+        let mut found = false;
+        for m in self.program.definitions.values().flat_map(|d| &d.mappings) {
+            for (logical, (name, storage)) in m.types.iter().zip(&m.columns) {
+                if logical == ty && !name.is_empty() {
+                    if storage != "uuid" {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+        }
+        found
+    }
     fn bind(&mut self, origin: Origin, ty: &str) -> Slot {
         let i = self
             .origins
@@ -448,7 +561,30 @@ impl Planner<'_> {
                 self.origins.push(origin);
                 self.origins.len() - 1
             });
-        Slot::typed(ty, Expr::Bind(i + 1))
+        let array = matches!(
+            self.origins[i],
+            Origin::Candidates | Origin::ContextColumn(..)
+        );
+        let value = if self.profile.array_scans {
+            Expr::TypedBind(
+                i + 1,
+                match ty {
+                    "int" => "bigint",
+                    "boolean" => "boolean",
+                    _ => "text",
+                }
+                .into(),
+                array,
+            )
+        } else {
+            Expr::Bind(i + 1)
+        };
+        let value = if self.uuid_type(ty) && !array {
+            Expr::Native(Box::new(value), "uuid".into())
+        } else {
+            value
+        };
+        Slot::typed(ty, value)
     }
     fn term(&mut self, term: &Term, env: &Env) -> Result<Slot, String> {
         match term {
@@ -464,6 +600,7 @@ impl Planner<'_> {
                     .ok_or_else(|| format!("Unknown global {name}"))?;
                 Ok(self.bind(Origin::Global(name.clone()), ty))
             }
+
             Term::Literal(ty, value) => literal(ty, value),
             Term::Wildcard => Err("Wildcard has no value".into()),
         }
@@ -473,7 +610,15 @@ impl Planner<'_> {
             Argument::Bound(v) => Some(self.bind(Origin::Argument(i), v.type_name())),
             Argument::Outer(ty) => {
                 let (alias, col) = self.request.outer.get(&i).ok_or("Missing outer column")?;
-                Some(Slot::typed(ty, Expr::col(alias, col)))
+                let value = Expr::col(alias, col);
+                Some(Slot::typed(
+                    ty,
+                    if self.uuid_type(ty) {
+                        Expr::Native(Box::new(value), "uuid".into())
+                    } else {
+                        value
+                    },
+                ))
             }
             Argument::Free(_) => None,
         })
@@ -581,7 +726,10 @@ impl Planner<'_> {
                 }
                 slots.push(slot);
             } else {
-                if range == Some(i) {
+                if range == Some(i)
+                    && (!self.profile.array_scans
+                        || matches!(storage.as_str(), "text" | "bigint" | "integer"))
+                {
                     let min = if storage == "text" {
                         Expr::Text(String::new())
                     } else {
@@ -591,6 +739,17 @@ impl Planner<'_> {
                 } else {
                     block.test(value.clone().present());
                 }
+                let value = if self.profile.array_scans {
+                    match storage.as_str() {
+                        "uuid" => Expr::Native(Box::new(value), storage.clone()),
+                        "timestamptz:s" | "timestamptz:ms" => {
+                            Expr::Epoch(Box::new(value), storage.ends_with("ms"))
+                        }
+                        _ => value,
+                    }
+                } else {
+                    value
+                };
                 let value = if self.profile.preserve_text_collation && storage == "text" {
                     value.collate()
                 } else {
@@ -864,6 +1023,8 @@ impl Planner<'_> {
             }
         }
         let layout = Layout {
+            uuid: types.iter().map(|ty| self.uuid_type(ty)).collect(),
+            pg: self.profile.array_scans,
             types,
             live: self.live_columns(id, recursive, proof),
             proof,
@@ -906,23 +1067,51 @@ impl Planner<'_> {
             arms.push(self.finish(id, &layout, block, slots, &seed_demand, (vec![], None)));
         }
         if def.context || (def.declared && self.program.database.is_none()) {
-            for (i, (name, row)) in self.request.context.iter().enumerate() {
-                if name != &id.0 || row.len() != id.1 {
-                    continue;
+            if self.profile.array_scans {
+                let mut groups = BTreeMap::<Vec<&str>, Vec<usize>>::new();
+                for (i, (name, row)) in self.request.context.iter().enumerate() {
+                    if name == &id.0 && row.len() == id.1 {
+                        groups
+                            .entry(row.iter().map(GroundTerm::type_name).collect())
+                            .or_default()
+                            .push(i);
+                    }
                 }
-                let slots = row
-                    .iter()
-                    .enumerate()
-                    .map(|(j, v)| self.bind(Origin::Context(i, j), v.type_name()))
-                    .collect();
-                arms.push(self.finish(
-                    id,
-                    &layout,
-                    SelectBlock::default(),
-                    slots,
-                    &seed_demand,
-                    (vec![], None),
-                ));
+                for (types, rows) in groups {
+                    let alias = self.alias();
+                    let mut block = SelectBlock::default();
+                    let arrays = types
+                        .iter()
+                        .enumerate()
+                        .map(|(j, ty)| self.bind(Origin::ContextColumn(rows.clone(), j), ty).value)
+                        .collect();
+                    block.join(Source::Unnest(arrays), alias.clone());
+                    let slots = types
+                        .iter()
+                        .enumerate()
+                        .map(|(j, ty)| Slot::typed(ty, Expr::col(&alias, &format!("c{j}"))))
+                        .collect();
+                    arms.push(self.finish(id, &layout, block, slots, &seed_demand, (vec![], None)));
+                }
+            } else {
+                for (i, (name, row)) in self.request.context.iter().enumerate() {
+                    if name != &id.0 || row.len() != id.1 {
+                        continue;
+                    }
+                    let slots = row
+                        .iter()
+                        .enumerate()
+                        .map(|(j, v)| self.bind(Origin::Context(i, j), v.type_name()))
+                        .collect();
+                    arms.push(self.finish(
+                        id,
+                        &layout,
+                        SelectBlock::default(),
+                        slots,
+                        &seed_demand,
+                        (vec![], None),
+                    ));
+                }
             }
         }
         for step in [false, true] {
@@ -993,12 +1182,36 @@ impl Planner<'_> {
         if arms.is_empty() {
             let mut block = SelectBlock::default();
             for col in layout.columns() {
-                block.project(Expr::Null, &col);
+                let value = layout
+                    .types
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, ty)| {
+                        if col != format!("t{i}_value") || !layout.pg {
+                            return None;
+                        }
+                        let storage = if layout.uuid[i] {
+                            "uuid"
+                        } else {
+                            match ty.as_str() {
+                                "int" => "bigint",
+                                "boolean" => "boolean",
+                                _ => "text",
+                            }
+                        };
+                        Some(Expr::Native(Box::new(Expr::Null), storage.into()))
+                    })
+                    .unwrap_or(Expr::Null);
+                block.project(value, &col);
             }
             block.test(Expr::False);
             arms.push(Query::Select(block));
         }
-        let body = compound(arms, !recursive);
+        let body = if recursive && self.profile.array_scans {
+            recursive_body(arms, &name)
+        } else {
+            compound(arms, !recursive)
+        };
         let source = if recursive || (shared && !def.clauses.is_empty()) {
             self.ctes.push(CTE {
                 name,
@@ -1199,6 +1412,8 @@ impl Planner<'_> {
         let id = &atom.relation;
         let def = &self.program.definitions[id];
         let layout = Layout {
+            uuid: def.types.iter().map(|ty| self.uuid_type(ty)).collect(),
+            pg: self.profile.array_scans,
             types: def.types.clone(),
             live: vec![true; id.1],
             proof: self.request.mode == Mode::Proof,
@@ -1247,7 +1462,27 @@ impl Planner<'_> {
         if arms.is_empty() {
             let mut block = SelectBlock::default();
             for col in layout.columns() {
-                block.project(Expr::Null, &col);
+                let value = layout
+                    .types
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, ty)| {
+                        if col != format!("t{i}_value") || !layout.pg {
+                            return None;
+                        }
+                        let storage = if layout.uuid[i] {
+                            "uuid"
+                        } else {
+                            match ty.as_str() {
+                                "int" => "bigint",
+                                "boolean" => "boolean",
+                                _ => "text",
+                            }
+                        };
+                        Some(Expr::Native(Box::new(Expr::Null), storage.into()))
+                    })
+                    .unwrap_or(Expr::Null);
+                block.project(value, &col);
             }
             block.test(Expr::False);
             arms.push(Query::Select(block));
@@ -1281,7 +1516,16 @@ impl Planner<'_> {
                 Term::Var(name) if !env.contains_key(name) => {
                     env.insert(name.clone(), slot.clone());
                 }
-                _ => block.test(slot.eq(&self.term(term, env)?)),
+                _ => {
+                    let mut rhs = self.term(term, env)?;
+                    if self.profile.array_scans
+                        && slot.ty().is_empty()
+                        && matches!(rhs.ty(), "int" | "boolean")
+                    {
+                        rhs.value = Expr::Cast(Box::new(rhs.value), Storage::Text);
+                    }
+                    block.test(slot.eq(&rhs))
+                }
             }
         }
         Ok((
@@ -1513,12 +1757,19 @@ impl Planner<'_> {
                 let ty = if ty == "bool" { "boolean" } else { ty.as_str() };
                 block.test(slot.restrict(ty));
                 if !self.request.candidates.is_empty() {
-                    let mut candidates = vec![];
-                    for (j, value) in self.request.candidates.iter().enumerate() {
-                        let candidate = self.bind(Origin::Candidate(j), value.type_name());
-                        candidates.push(slot.eq(&candidate));
+                    if self.profile.array_scans {
+                        let candidate = self.bind(Origin::Candidates, ty);
+                        let alias = self.alias();
+                        block.join(Source::Unnest(vec![candidate.value]), alias.clone());
+                        block.test(slot.eq(&Slot::typed(ty, Expr::col(&alias, "c0"))));
+                    } else {
+                        let mut candidates = vec![];
+                        for (j, value) in self.request.candidates.iter().enumerate() {
+                            let candidate = self.bind(Origin::Candidate(j), value.type_name());
+                            candidates.push(slot.eq(&candidate));
+                        }
+                        block.test(Expr::Or(candidates));
                     }
-                    block.test(Expr::Or(candidates));
                 }
                 if self.request.mode == Mode::Bindings {
                     if self.request.equalities.iter().any(|(_, right)| *right == i) {
@@ -1532,7 +1783,8 @@ impl Planner<'_> {
                     if ty.is_empty() {
                         block.project(slot.tag.clone(), &format!("t{i}_tag"));
                     }
-                    block.project(slot.value.clone(), &format!("t{i}_value"));
+                    let value = slot.value.clone();
+                    block.project(value, &format!("t{i}_value"));
                     columns.push(ty);
                 }
             }
@@ -1639,6 +1891,34 @@ fn empty(request: &Request) -> SqlPlan {
     }
 }
 
+/// Group actions with the same direct dependency footprint. Their grants
+/// share a bound action column while unrelated recursive walks stay outside
+/// the query. Variable-action rules belong to every group.
+fn shared_program(program: &Program, action: &str) -> Option<Program> {
+    let mut groups = BTreeMap::<&str, BTreeSet<(&str, &Relation)>>::new();
+    for name in ["allow", "deny"] {
+        if let Some(def) = program.definitions.get(&(name.into(), 3)) {
+            for clause in &def.clauses {
+                if let Term::Literal(_, a) = &clause.head.terms[1] {
+                    let group = groups.entry(a).or_default();
+                    group.extend(clause.inputs().map(|(atom, _)| (name, &atom.relation)));
+                }
+            }
+        }
+    }
+    groups.get(action)?;
+    let mut filtered = program.clone();
+    for name in ["allow", "deny"] {
+        if let Some(def) = filtered.definitions.get_mut(&(name.into(), 3)) {
+            def.clauses.retain(|clause| match &clause.head.terms[1] {
+                Term::Literal(_, a) => groups.get(a.as_str()) == groups.get(action),
+                _ => true,
+            });
+        }
+    }
+    Some(filtered)
+}
+
 /// Plan a query, keeping request data separate from the reusable SQL tree.
 pub fn build(
     program: &Program,
@@ -1654,6 +1934,19 @@ pub(crate) fn build_scoped(
     profile: DialectProfile,
     namespace: usize,
 ) -> Result<SqlPlan, String> {
+    let shared = if request.shared_action && request.predicate == "authorize" {
+        match request.args.get(1) {
+            Some(Argument::Bound(GroundTerm::Constant(Value::String(action))))
+                if known_action(program, action) =>
+            {
+                shared_program(program, action)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let program = shared.as_ref().unwrap_or(program);
     let mut planner = Planner {
         program,
         request,
@@ -1684,7 +1977,9 @@ pub(crate) fn build_scoped(
         let mut slot = None;
         if auth && i == 1 && id.1 == 3 {
             if let Argument::Bound(GroundTerm::Constant(Value::String(action))) = arg {
-                if known_action(program, action) {
+                if shared.is_some() {
+                    slot = planner.query_arg(i)?;
+                } else if known_action(program, action) {
                     slot = Some(Slot::typed("string", Expr::Text(action.clone())));
                 } else if program.definitions.get(&id).is_none_or(|d| {
                     d.mappings.is_empty()
@@ -1703,7 +1998,8 @@ pub(crate) fn build_scoped(
         };
         if auth && i == 1 && id.1 == 3 {
             if let Some(slot) = &mut slot {
-                slot.unknown_action = matches!(slot.value, Expr::Bind(_));
+                slot.unknown_action =
+                    shared.is_none() && matches!(slot.value, Expr::Bind(_) | Expr::TypedBind(..));
             }
         }
         demand.push(slot);
@@ -1731,6 +2027,7 @@ pub(crate) fn build_scoped(
         }
     }
     if auth
+        && (deny.is_none() || !profile.array_scans)
         && program.definitions.get(&id).is_none_or(|d| {
             d.mappings.is_empty()
                 && !d.declared
@@ -1802,6 +2099,12 @@ impl Query {
                         Source::Table(_) => (),
                         Source::Derived(q) => q.visit_binds(visitor),
                         Source::JsonEach(e) => e.visit_binds(visitor),
+                        Source::Lateral(q) => q.visit_binds(visitor),
+                        Source::Unnest(es) => {
+                            for e in es {
+                                e.visit_binds(visitor)
+                            }
+                        }
                     }
                     for e in &mut join.on {
                         e.visit_binds(visitor);
@@ -1828,7 +2131,8 @@ impl Query {
 impl Expr {
     fn visit_binds(&mut self, visitor: &mut impl FnMut(&mut usize)) {
         match self {
-            Self::Bind(slot) => visitor(slot),
+            Self::Bind(slot) | Self::TypedBind(slot, ..) => visitor(slot),
+            Self::Native(e, _) | Self::Epoch(e, _) => e.visit_binds(visitor),
             Self::Compare(a, _, b) | Self::ProofContains(a, b) | Self::ProofAppend(a, b) => {
                 a.visit_binds(visitor);
                 b.visit_binds(visitor);
@@ -1856,6 +2160,7 @@ impl Expr {
             | Self::Null
             | Self::Column(..)
             | Self::Text(_)
+            | Self::Boolean(_)
             | Self::Integer(_) => (),
         }
     }

@@ -56,6 +56,7 @@ pub fn parameter(v: &Value) -> rusqlite::types::Value {
     match v {
         Value::String(s) => Sql::Text(s.clone()),
         Value::Int64(n) => Sql::Integer(*n),
+        Value::Array(_) => Sql::Null,
         Value::Boolean(b) => Sql::Integer(i64::from(*b)),
     }
 }
@@ -114,6 +115,7 @@ impl Statement {
             query = match value {
                 Value::String(s) => query.bind(s),
                 Value::Int64(n) => query.bind(*n),
+                Value::Array(_) => return Err("Unexpected array".into()),
                 Value::Boolean(b) => query.bind(*b),
             };
         }
@@ -200,7 +202,9 @@ fn proof_steps(tree: &serde_json::Value, steps: &mut Vec<crate::Fact>) -> Result
     let mut terms = vec![];
     for pair in fields.chunks_exact(2) {
         let ty = pair[0].as_str().ok_or("Invalid proof type")?;
-        let value = if let Some(n) = pair[1].as_i64() {
+        let value = if let Some(b) = pair[1].as_bool() {
+            Value::Boolean(b)
+        } else if let Some(n) = pair[1].as_i64() {
             Value::Int64(n)
         } else {
             Value::String(pair[1].as_str().ok_or("Invalid proof payload")?.into())
