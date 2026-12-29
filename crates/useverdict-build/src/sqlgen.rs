@@ -16,6 +16,24 @@ pub fn expand(
     sql: &str,
     lint: &BTreeMap<String, String>,
 ) -> Result<String, String> {
+    if client
+        .general()
+        .program()
+        .definitions
+        .values()
+        .any(|d| d.context)
+    {
+        return Err("context-relation".into());
+    }
+    expand_without_context(client, sql, lint)
+}
+/// Compile a host query for a request explicitly known to have no context facts.
+/// Mapped rows of context-capable relations still participate.
+pub fn expand_without_context(
+    client: &AuthorizationClient,
+    sql: &str,
+    lint: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let program = client.general().program();
     if program.profile.as_deref() == Some("general")
         || !program.definitions.contains_key(&("allow".into(), 3))
@@ -24,11 +42,6 @@ pub fn expand(
     }
     validate_inline(program, sql)?;
     let tokens = tokenize(sql)?;
-    if program.definitions.values().any(|d| d.context)
-        && tokens.iter().any(|t| t.eq_ignore_ascii_case("verdict"))
-    {
-        return Err("context-relation".into());
-    }
     let mut result = String::new();
     let mut last = 0;
     let mut i = 0;

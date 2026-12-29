@@ -465,15 +465,7 @@ impl Runner<'_> {
         let pg = self.client.general().program().database.as_deref() == Some("postgres");
         let bind = if pg { "$" } else { "?" };
         let domain = terms(&op["candidateDomain"])?;
-        if self.inline
-            && self
-                .client
-                .general()
-                .program()
-                .definitions
-                .values()
-                .any(|d| d.context)
-        {
+        if self.inline && !self.inputs.context.is_empty() {
             return Ok(json!({"kind":"unsupported","reason":"context-relation"}));
         }
         let mut values = vec![];
@@ -542,8 +534,11 @@ impl Runner<'_> {
                 params.extend(group.iter().map(GroundTerm::value));
                 let template =
                     format!("SELECT c.column1 FROM (VALUES {slots}) AS c(column1) WHERE {marker}");
-                let sql =
-                    useverdict_build::sqlgen::expand(self.client, &template, &BTreeMap::new())?;
+                let sql = useverdict_build::sqlgen::expand_without_context(
+                    self.client,
+                    &template,
+                    &BTreeMap::new(),
+                )?;
                 let mut used = BTreeSet::new();
                 let tokens = useverdict::source::tokenize(&sql)?;
                 for token in &tokens {
