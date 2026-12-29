@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { expectedBaselineErrors, buildConformanceReport, summarizeBaseline, renderJobSummary, checkGatedScore, checkScore, negativeScore, readGatedSummary } from './conformance-report.mjs';
+import { classifySeeds, shouldFailConformance, buildConformanceReport, summarizeBaseline, renderJobSummary, checkGatedScore, checkScore, negativeScore, readGatedSummary } from './conformance-report.mjs';
 
 const { VERDICT_CONFORMANCE_BIN: cli, CONFORMANCE_WORKER_BIN: worker,
   CONFORMANCE_OUT_DIR: outDir, CONFORMANCE_REPORT_DIR: reportDir } = process.env;
@@ -13,7 +13,7 @@ const count = mode === 'smoke' ? 1 : 25;
 const manifestPath = 'conformance-targets.json';
 const baselinePath = 'conformance-baseline.json';
 const {targets} = JSON.parse(readFileSync(manifestPath));
-const {readBaseline, scenarios, generateNegativeCase, createNegativeWorker} =
+const {readBaseline, scenarios, replaySeeds, generateNegativeCase, createNegativeWorker} =
   await import(pathToFileURL(process.env.CONFORMANCE_MODULE));
 const baseline = readBaseline(baselinePath);
 const started = performance.now();
@@ -39,6 +39,7 @@ function key(target, suite, seed) {
 
 for (const entry of baseline) {
   const id = key(entry.target, entry.suite, entry.seed_or_scenario);
+  if (entry.suite !== 'negative') continue;
   assert.equal(entry.check_id, 'error/UNSUPPORTED_CAPABILITY');
   assert.equal(entry.message, 'UNIMPLEMENTED_SLICE4');
   assert.ok(!expected.has(id), id);
@@ -51,9 +52,10 @@ function recordNegative(seed, score) {
   assert.ok(!observed.has(id), id);
   observed.add(id);
   const signature = 'unsupported_capability';
+  if (score.failed !== Number(expected.has(id))) return 'newFailed';
   checkScore(id, score, expected.has(id) ? signature : null);
-  // Only an exact, previously validated baseline error can be counted as skipped.
-  return score.failed;
+  // Only an exact, previously validated baseline error can be counted as known failed.
+  return score.failed ? 'knownFailed' : 'passed';
 }
 
 function invoke(args) {
@@ -82,17 +84,17 @@ async function runNegative() {
       ['neg-5', 'excess-arity'], ['neg-20', 'zero-arity'], ['neg-38', 'bigint-entity'],
     ]);
     for (const seed of mutations.keys()) seeds.add(seed);
-    let skipped = 0;
+    const counts = {passed: 0, knownFailed: 0, newFailed: 0, skipped: 0};
     for (const seed of seeds) {
       const request = generateNegativeCase(seed);
       if (mutations.has(seed)) {
         assert.equal(request.mutation, mutations.get(seed), seed);
       }
       const response = await client.evaluate(request, 5000);
-      skipped += recordNegative(seed, negativeScore(response));
+      counts[recordNegative(seed, negativeScore(response))]++;
     }
     recordTarget('negative', 'rust-negative', seeds.size, {
-      passed: seeds.size - skipped, failed: 0, skipped, signatures: {},
+      ...counts, signatures: {},
     });
   } finally {
     await client.close();
@@ -123,11 +125,23 @@ function runGated(suite, active) {
     assert.ok(requested >= minimum);
     if (isScenarioSuite || mode === 'smoke') assert.equal(requested, minimum);
     const matches = baseline.filter(e => e.suite === suite && e.target === target);
-    const expectedErrors = expectedBaselineErrors(matches, mode, minimum, isScenarioSuite);
-    checkGatedScore(target, score, requested, expectedErrors, summary.skipped[target]);
+    const aot = capability.startsWith('aot-');
+    const prefix = suite.split('-')[0] + (aot ? '-aot' : '');
+    const seeds = isScenarioSuite ? scenarios(dialect).map(b => b.seed)
+      : Array.from({length: count}, (_, i) => prefix + '-' + i);
+    const group = active.filter(t => t.capability.startsWith('aot-') === aot).map(t => t.target);
+    const evaluated = new Set(mode === 'full' && !isScenarioSuite
+      ? replaySeeds(baseline, suite, group, seeds, aot) : seeds);
+    assert.equal(evaluated.size, requested);
+    const counts = classifySeeds(score, target, evaluated, matches, summary.issues);
+    checkGatedScore(target, counts, requested);
     const id = capability.startsWith('aot-') ? suite + '-aot' : suite;
-    recordTarget(id, target, requested, score);
-    results.get(id).replayedSeeds = requested - minimum;
+    recordTarget(id, target, requested, {...counts, signatures: score.signatures});
+    const campaign = results.get(id);
+    campaign.replayedSeeds = requested - minimum;
+    campaign.fatal = summary.fatal;
+    campaign.exitCode = summary.fatal ? 1 : 0;
+    campaign.diagnostics = summary.issues;
   }
 }
 
@@ -172,3 +186,4 @@ if (reportDir) {
   mkdirSync(reportDir, {recursive: true});
   writeFileSync(join(reportDir, 'conformance-' + mode + '.json'), JSON.stringify(report, null, 2) + '\n');
 }
+if (shouldFailConformance(report)) process.exitCode = 1;
