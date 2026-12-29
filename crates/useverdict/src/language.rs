@@ -1,25 +1,3 @@
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn bounded_disjunction_carries_shared_variable() {
-        let program = super::compile(
-            r#"
-            declare a(User); declare b(User);
-            p(x) if (a(x) or b(x)) and (a(x) or b(x))
-                and (a(x) or b(x)) and (a(x) or b(x));
-        "#,
-        )
-        .unwrap();
-        assert!(program.definitions.values().all(|d| d.clauses.len() <= 8));
-        assert!(
-            program
-                .definitions
-                .keys()
-                .any(|(name, arity)| name.starts_with('#') && *arity == 1)
-        );
-    }
-}
-
 use crate::clause::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -812,4 +790,26 @@ fn literal_group(arms: &Arms, prefix: &Arms) -> Option<Part> {
                 .any(|part| matches!(part,Part::Join(a) if a.terms.contains(var)))
         })
         .then(|| Part::Filter(var.clone(), values))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bounded_disjunction_carries_shared_variable() {
+        let program = super::compile(
+            r#"
+            declare a(User); declare b(User);
+            p(x) if (a(x) or b(x)) and (a(x) or b(x))
+                and (a(x) or b(x)) and (a(x) or b(x));
+        "#,
+        )
+        .unwrap();
+        assert!(program.definitions.values().all(|d| d.clauses.len() <= 8));
+        assert!(
+            program
+                .definitions
+                .keys()
+                .any(|(name, arity)| name.starts_with('#') && *arity == 1)
+        );
+    }
 }
