@@ -1,5 +1,6 @@
+mod runtime;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::{Value, json, value::RawValue};
 use std::io::{self, BufRead, Write};
 
 #[derive(Deserialize)]
@@ -41,22 +42,9 @@ struct NegativeRequest<'a> {
 }
 
 #[derive(Serialize)]
-struct Failure {
-    id: String,
-    ok: bool,
-    error: WorkerError,
-}
-
-#[derive(Serialize)]
-struct WorkerError {
-    code: &'static str,
-    message: &'static str,
-}
-
-#[derive(Serialize)]
 struct Batch<'a> {
     mode: &'static str,
-    responses: &'a [Failure],
+    responses: &'a [serde_json::Value],
 }
 
 fn main() -> io::Result<()> {
@@ -75,7 +63,7 @@ fn main() -> io::Result<()> {
     let mut output = io::stdout().lock();
     let mut responses = Vec::new();
     for line in io::stdin().lock().split(b'\n') {
-        let response = evaluate(&line?, negative);
+        let response = evaluate(&line?, negative, batch || args.len() > 1);
         if batch {
             responses.push(response);
         } else {
@@ -105,52 +93,68 @@ fn send(output: &mut impl Write, response: &impl Serialize) -> io::Result<()> {
     output.flush()
 }
 
-fn evaluate(line: &[u8], negative: bool) -> Failure {
-    let id = if negative {
-        serde_json::from_slice::<NegativeRequest>(line)
-            .ok()
-            .and_then(|request| {
-                // Negative inputs can contain escaped lone surrogates that Rust strings cannot represent.
-                let is_string = |value: &RawValue| value.get().starts_with('"');
-                (is_string(request.policy_vd) && request.inline_sql.is_none_or(is_string))
-                    .then_some(request.id)
-            })
+fn evaluate(line: &[u8], negative: bool, deferred: bool) -> Value {
+    let result = if negative {
+        validate(line)
     } else {
-        serde_json::from_slice::<WorkerRequest>(line)
-            .ok()
-            .and_then(|request| {
-                request
-                    .bundle
-                    .requests
-                    .iter()
-                    .all(|entry| {
-                        !entry.id.is_empty()
-                            && entry
-                                .operations
-                                .iter()
-                                .all(|op| !op.id.is_empty() && !op.kind.is_empty())
-                    })
-                    .then_some(request.id)
-            })
+        run(line, deferred)
     };
-    match id {
-        Some(id) if !id.is_empty() => Failure {
-            id,
-            ok: false,
-            error: WorkerError {
-                code: "UNSUPPORTED_CAPABILITY",
-                message: "UNIMPLEMENTED_SLICE4",
-            },
-        },
-        _ => Failure {
-            id: serde_json::from_slice::<RequestId>(line)
-                .map(|request| request.id)
-                .unwrap_or_default(),
-            ok: false,
-            error: WorkerError {
-                code: "INVALID_REQUEST",
-                message: "Invalid worker request",
-            },
-        },
+    result.unwrap_or_else(|| {
+        let id=serde_json::from_slice::<RequestId>(line).map(|request| request.id).unwrap_or_default();
+        json!({"id":id,"ok":false,"error":{"code":"INVALID_REQUEST","message":"Invalid worker request"}})
+    })
+}
+
+fn validate(line: &[u8]) -> Option<Value> {
+    let request = serde_json::from_slice::<NegativeRequest>(line).ok()?;
+    let is_string = |value: &RawValue| value.get().starts_with('"');
+    if request.id.is_empty()
+        || !is_string(request.policy_vd)
+        || !request.inline_sql.is_none_or(is_string)
+    {
+        return None;
     }
+    // A lone surrogate survives RawValue parsing but cannot become a Rust string.
+    let accepted = serde_json::from_str::<String>(request.policy_vd.get())
+        .ok()
+        .and_then(|src| useverdict::language::compile_mapped(&src).ok())
+        .is_some_and(|program| {
+            request.inline_sql.is_none_or(|sql| {
+                serde_json::from_str::<String>(sql.get())
+                    .is_ok_and(|sql| useverdict::source::validate_inline(&program, &sql).is_ok())
+            })
+        });
+    Some(json!({"id":request.id,"ok":true,"rejected":!accepted}))
+}
+
+fn run(line: &[u8], deferred: bool) -> Option<Value> {
+    let request = serde_json::from_slice::<WorkerRequest>(line).ok()?;
+    if request.id.is_empty()
+        || request.bundle.requests.iter().any(|entry| {
+            entry.id.is_empty()
+                || entry
+                    .operations
+                    .iter()
+                    .any(|op| op.id.is_empty() || op.kind.is_empty())
+        })
+    {
+        return None;
+    }
+    let value = serde_json::from_slice::<Value>(line).ok()?;
+    let bundle = &value["bundle"];
+    let sqlite = bundle["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|cap| cap == "core-mapped-sqlite"));
+    let id = request.id;
+    if deferred || !(bundle["level"] == "deductive" || sqlite) {
+        return Some(
+            json!({"id":id,"ok":false,"error":{"code":"UNSUPPORTED_CAPABILITY","message":"UNIMPLEMENTED_SLICE4"}}),
+        );
+    }
+    Some(match runtime::evaluate(bundle) {
+        Ok(requests) => json!({"id":id,"ok":true,"requests":requests}),
+        Err(message) => {
+            json!({"id":id,"ok":false,"error":{"code":"EVALUATION_ERROR","message":message}})
+        }
+    })
 }

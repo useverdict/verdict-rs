@@ -49,7 +49,7 @@ fn persistent_stream_recovers_and_flushes_before_eof() {
 }
 
 #[test]
-fn negative_preserves_ids_and_never_claims_rejection() {
+fn negative_preserves_ids_and_reports_rejection() {
     let mut child = worker("--negative-stdio");
     let mut input = child.stdin.take().unwrap();
     writeln!(input, r#"{{"id":"bad","policyVd":false}}"#).unwrap();
@@ -74,7 +74,10 @@ fn negative_preserves_ids_and_never_claims_rejection() {
     assert_eq!(responses[0]["error"]["code"], "INVALID_REQUEST");
     assert_eq!(responses[1]["id"], "surrogate");
     assert_eq!(responses[1]["error"]["code"], "INVALID_REQUEST");
-    assert_eq!(responses[2..], [unsupported("a"), unsupported("b")]);
+    assert_eq!(responses[2]["id"], "a");
+    assert_eq!(responses[3]["id"], "b");
+    assert_eq!(responses[2]["rejected"], true);
+    assert_eq!(responses[3]["rejected"], true);
 }
 
 #[test]

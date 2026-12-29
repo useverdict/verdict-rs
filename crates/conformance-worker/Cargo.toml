@@ -11,3 +11,5 @@ homepage.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+useverdict = { path = "../useverdict", features = ["rusqlite"] }
+rusqlite = "0.32.1"

@@ -1,0 +1,28 @@
+[package]
+name = "useverdict"
+version = "0.1.0-alpha.0"
+description = "Logic-to-SQL compiler and embedded authorization client for Verdict"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = ["compiler", "macros", "aot"]
+compiler = ["aot"]
+aot = ["dep:serde_json"]
+macros = ["dep:useverdict-macros"]
+uuid = ["dep:uuid"]
+rusqlite = ["aot", "dep:rusqlite"]
+sqlx-sqlite = ["aot", "dep:sqlx", "sqlx/sqlite", "sqlx/runtime-tokio"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
+useverdict-macros = { version = "0.1.0-alpha.0", path = "../useverdict-macros", optional = true }
+uuid = { version = "1", optional = true }
+rusqlite = { version = "0.32.1", optional = true, features = ["bundled"] }
+sqlx = { version = "0.8.6", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

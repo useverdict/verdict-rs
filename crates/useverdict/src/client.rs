@@ -1,0 +1,677 @@
+#[cfg(feature = "rusqlite")]
+use crate::{BindingRow, FromVerdictRow};
+use crate::{
+    Fact, GroundTerm, Query, Term, Value,
+    clause::Program,
+    plan::{self, Argument, Mode, Request},
+    sqlite::{self, Statement},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Default)]
+pub struct Inputs {
+    pub globals: BTreeMap<String, GroundTerm>,
+    pub context: Vec<Fact>,
+}
+impl Inputs {
+    pub fn request(&self, name: &str, args: Vec<Argument>, mode: Mode) -> Request {
+        Request {
+            predicate: name.into(),
+            args,
+            mode,
+            globals: self.globals.clone(),
+            context: self
+                .context
+                .iter()
+                .map(|f| (f.name.clone(), f.terms.clone()))
+                .collect(),
+            equalities: vec![],
+            candidates: vec![],
+            outer: BTreeMap::new(),
+            traversal: None,
+            correlated: false,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    Full,
+    Positive,
+    Actions(Vec<String>),
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Shape {
+    scope: Scope,
+    predicate: String,
+    args: Vec<(u8, String)>,
+    action: Option<String>,
+    globals: BTreeMap<String, String>,
+    context: Vec<(String, Vec<String>)>,
+    candidates: Vec<String>,
+    equalities: Vec<(usize, usize)>,
+    mode: u8,
+    outer: BTreeMap<usize, (String, String)>,
+    traversal: Option<String>,
+    correlated: bool,
+}
+
+impl Shape {
+    fn new(program: &Program, request: &Request, scope: Scope) -> Self {
+        let action = match request.args.get(1) {
+            Some(Argument::Bound(GroundTerm::Constant(Value::String(a))))
+                if request.predicate == "authorize" && plan::known_action(program, a) =>
+            {
+                Some(a.clone())
+            }
+            _ => None,
+        };
+        let types = |terms: &[GroundTerm]| terms.iter().map(|t| t.type_name().to_owned()).collect();
+        Self {
+            scope,
+            predicate: request.predicate.clone(),
+            args: request
+                .args
+                .iter()
+                .map(|a| match a {
+                    Argument::Bound(v) => (0, v.type_name().into()),
+                    Argument::Free(ty) => (1, ty.clone()),
+                    Argument::Outer(ty) => (2, ty.clone()),
+                })
+                .collect(),
+            action,
+            globals: request
+                .globals
+                .iter()
+                .map(|(k, v)| (k.clone(), v.type_name().into()))
+                .collect(),
+            context: request
+                .context
+                .iter()
+                .map(|(name, terms)| (name.clone(), types(terms)))
+                .collect(),
+            candidates: types(&request.candidates),
+            equalities: request.equalities.clone(),
+            mode: request.mode as u8,
+            outer: request.outer.clone(),
+            traversal: request.traversal.clone(),
+            correlated: request.correlated,
+        }
+    }
+}
+#[derive(Clone)]
+struct Template {
+    sql: String,
+    columns: Vec<String>,
+    origins: Vec<plan::Origin>,
+}
+#[derive(Clone)]
+pub struct GeneralClient {
+    program: Arc<Program>,
+    cache: Arc<Mutex<BTreeMap<Shape, Template>>>,
+}
+impl GeneralClient {
+    pub fn new(source: &str) -> Result<Self, String> {
+        let program = crate::language::compile(source)?;
+        if program.database.as_deref().is_some_and(|db| db != "sqlite") {
+            return Err("Expected a SQLite policy".into());
+        }
+        Ok(Self {
+            program: Arc::new(program),
+            cache: Default::default(),
+        })
+    }
+
+    /// Cache only the shape and symbolic input locations. Rebind all data on each call.
+    pub fn prepare(&self, request: &Request) -> Result<Statement, String> {
+        self.prepare_scope(request, Scope::Full)
+    }
+
+    fn prepare_scope(&self, request: &Request, scope: Scope) -> Result<Statement, String> {
+        self.validate_inputs(request)?;
+        let key = Shape::new(&self.program, request, scope);
+        let cached = self
+            .cache
+            .lock()
+            .map_err(|_| "Cache lock failed")?
+            .get(&key)
+            .cloned();
+        let template = match cached {
+            Some(template) => template,
+            None => {
+                let filtered;
+                let program = match &key.scope {
+                    Scope::Full => self.program.as_ref(),
+                    scope => {
+                        filtered = self.specialize(scope);
+                        &filtered
+                    }
+                };
+                let plan = plan::build(program, request, plan::DialectProfile::SQLITE)?;
+                let template = Template {
+                    sql: sqlite::emit(&plan),
+                    columns: plan.columns,
+                    origins: plan.origins,
+                };
+                let mut cache = self.cache.lock().map_err(|_| "Cache lock failed")?;
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(key, template.clone());
+                template
+            }
+        };
+        let params = template
+            .origins
+            .iter()
+            .map(|origin| origin.resolve(request).ok_or("Missing input".to_string()))
+            .collect::<Result<_, _>>()?;
+        Ok(Statement {
+            sql: template.sql,
+            params,
+            columns: template.columns,
+        })
+    }
+
+    // Derive policy variants only on cache misses. Never retain request payloads.
+    fn specialize(&self, scope: &Scope) -> Program {
+        let mut program = (*self.program).clone();
+        match scope {
+            Scope::Positive => {
+                for def in program.definitions.values_mut() {
+                    def.clauses
+                        .retain(|c| c.tests.is_empty() && c.literal_filters.is_empty());
+                }
+            }
+            Scope::Actions(actions) => {
+                for name in ["allow", "deny"] {
+                    if let Some(def) = program.definitions.get_mut(&(name.into(), 3)) {
+                        def.clauses.retain(|clause| match &clause.head.terms[1] {
+                            crate::clause::Term::Literal(ty, value) if ty == "string" => {
+                                actions.contains(value)
+                            }
+                            _ => true,
+                        });
+                    }
+                }
+            }
+            Scope::Full => (),
+        }
+        program
+    }
+
+    fn validate_inputs(&self, request: &Request) -> Result<(), String> {
+        for (k, ty) in &self.program.globals {
+            if request.globals.get(k).is_some_and(|v| v.type_name() != ty) {
+                return Err(format!("Invalid global type for {k}"));
+            }
+        }
+        for (name, terms) in &request.context {
+            let def = self
+                .program
+                .definitions
+                .get(&(name.clone(), terms.len()))
+                .ok_or_else(|| format!("Unknown context predicate {name}"))?;
+            if !def.context && self.program.database.is_some() {
+                return Err(format!("Context not allowed for {name}"));
+            }
+            if def
+                .types
+                .iter()
+                .zip(terms)
+                .any(|(ty, v)| !ty.is_empty() && ty != v.type_name())
+            {
+                return Err(format!("Invalid context type for {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn query(&self, query: &Query, inputs: &Inputs) -> Result<Statement, String> {
+        let predicate = query.predicate();
+        let args = predicate
+            .terms
+            .iter()
+            .map(|term| match term {
+                Term::Ground(term) => Argument::Bound(term.clone()),
+                Term::Variable { qualifier, .. } => {
+                    Argument::Free(qualifier.clone().unwrap_or_default())
+                }
+            })
+            .collect();
+        let mut request = inputs.request(&predicate.name, args, Mode::Bindings);
+        let mut seen = BTreeMap::new();
+        for (i, term) in predicate.terms.iter().enumerate() {
+            if let Term::Variable { name, .. } = term {
+                if let Some(previous) = seen.insert(name, i) {
+                    request.equalities.push((previous, i));
+                }
+            }
+        }
+        self.prepare(&request)
+    }
+
+    #[cfg(feature = "rusqlite")]
+    /// Decode owned results. Borrowed IDs can be decoded from caller-owned binding rows.
+    pub fn query_as<T: for<'row> FromVerdictRow<'row>>(
+        &self,
+        db: &rusqlite::Connection,
+        query: &Query,
+        inputs: &Inputs,
+    ) -> Result<Vec<T>, String> {
+        let stmt = self.query(query, inputs)?;
+        stmt.execute(db)?
+            .into_iter()
+            .map(|raw| {
+                let mut values = stmt.decode(&raw)?.into_iter();
+                let mut row = BindingRow::new();
+                for term in &query.predicate().terms {
+                    if let Term::Variable { name, .. } = term {
+                        if !row.contains_key(name) {
+                            row.insert(name.clone(), values.next().ok_or("Missing binding")?);
+                        }
+                    }
+                }
+                T::from_verdict_row(&row, query.projection()).map_err(|e| e.to_string())
+            })
+            .collect()
+    }
+
+    /// Prepare a query that returns one valid witness, if one exists.
+    pub fn prove(&self, goal: &Fact, inputs: &Inputs) -> Result<Statement, String> {
+        self.prepare(&inputs.request(
+            &goal.name,
+            goal.terms.iter().cloned().map(Argument::Bound).collect(),
+            Mode::Proof,
+        ))
+    }
+
+    /// A positive certificate contains only facts and atom-only derivations.
+    /// The full proof remains available for rules with comparisons or negation.
+    pub fn positive_proof(&self, goal: &Fact, inputs: &Inputs) -> Result<Statement, String> {
+        let request = inputs.request(
+            &goal.name,
+            goal.terms.iter().cloned().map(Argument::Bound).collect(),
+            Mode::Proof,
+        );
+        self.prepare_scope(&request, Scope::Positive)
+    }
+
+    #[cfg(feature = "rusqlite")]
+    pub fn verify_tables(&self, db: &rusqlite::Connection) -> Result<(), String> {
+        self.check_tables(|table| {
+            let mut stmt = db
+                .prepare(&format!("PRAGMA table_info({})", sqlite::quote(table)))
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    #[cfg(feature = "sqlx-sqlite")]
+    pub async fn verify_tables_async(&self, db: &mut sqlx::SqliteConnection) -> Result<(), String> {
+        let mut tables = BTreeMap::new();
+        for mapping in self.program.definitions.values().flat_map(|d| &d.mappings) {
+            if tables.contains_key(&mapping.table) {
+                continue;
+            }
+            let columns = sqlx::query_as::<_, (String, String)>(
+                "SELECT name, type FROM pragma_table_info(?1)",
+            )
+            .bind(&mapping.table)
+            .fetch_all(&mut *db)
+            .await
+            .map_err(|e| e.to_string())?;
+            tables.insert(mapping.table.clone(), columns.into_iter().collect());
+        }
+        self.check_tables(|name| tables.remove(name).ok_or_else(|| "Missing table".into()))
+    }
+
+    #[cfg(any(feature = "rusqlite", feature = "sqlx-sqlite"))]
+    fn check_tables(
+        &self,
+        mut read: impl FnMut(&str) -> Result<BTreeMap<String, String>, String>,
+    ) -> Result<(), String> {
+        let mut tables = BTreeMap::new();
+        for def in self.program.definitions.values() {
+            for mapping in &def.mappings {
+                if !tables.contains_key(&mapping.table) {
+                    tables.insert(mapping.table.clone(), read(&mapping.table)?);
+                }
+                let columns = &tables[&mapping.table];
+                for (name, storage) in &mapping.columns {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let actual = columns
+                        .get(name)
+                        .ok_or_else(|| format!("Missing column {}.{name}", mapping.table))?;
+                    let valid = match storage.as_str() {
+                        "text" => actual.eq_ignore_ascii_case("text"),
+                        "boolean" | "bool" | "integer" | "int" => matches!(
+                            actual.to_ascii_lowercase().as_str(),
+                            "boolean" | "bool" | "integer" | "int"
+                        ),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(format!(
+                            "Unexpected type {actual} for {}.{name}",
+                            mapping.table
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Clone)]
+pub struct AuthorizationClient(GeneralClient);
+impl AuthorizationClient {
+    pub fn new(source: &str) -> Result<Self, String> {
+        Ok(Self(GeneralClient::new(source)?))
+    }
+    pub fn general(&self) -> &GeneralClient {
+        &self.0
+    }
+    pub fn sql(&self) -> Sql<'_> {
+        Sql(self)
+    }
+    pub fn authorize(
+        &self,
+        actor: GroundTerm,
+        action: &str,
+        resource: GroundTerm,
+        inputs: &Inputs,
+    ) -> Result<Statement, String> {
+        self.0.prepare(&inputs.request(
+            "authorize",
+            vec![
+                Argument::Bound(actor),
+                action_arg(action),
+                Argument::Bound(resource),
+            ],
+            Mode::Check,
+        ))
+    }
+    pub fn enumerate(
+        &self,
+        actor: GroundTerm,
+        action: &str,
+        ty: &str,
+        inputs: &Inputs,
+    ) -> Result<Statement, String> {
+        self.sql().authorized_ids(actor, action, ty, inputs)
+    }
+    pub fn filter(
+        &self,
+        actor: GroundTerm,
+        action: &str,
+        ty: &str,
+        candidates: Vec<GroundTerm>,
+        inputs: &Inputs,
+    ) -> Result<Statement, String> {
+        let mut request = inputs.request(
+            "authorize",
+            vec![
+                Argument::Bound(actor),
+                action_arg(action),
+                Argument::Free(ty.into()),
+            ],
+            Mode::Bindings,
+        );
+        if candidates.is_empty() {
+            self.0.validate_inputs(&request)?;
+            return Ok(Statement {
+                sql: "SELECT NULL WHERE FALSE".into(),
+                params: vec![],
+                columns: vec![ty.into()],
+            });
+        }
+        if candidates.iter().any(|c| c.type_name() != ty) {
+            return Err("Candidate type mismatch".into());
+        }
+        request.candidates = candidates;
+        self.0.prepare(&request)
+    }
+}
+fn action_arg(action: &str) -> Argument {
+    Argument::Bound(GroundTerm::Constant(Value::String(action.into())))
+}
+
+pub struct Sql<'a>(&'a AuthorizationClient);
+#[derive(Clone, Copy)]
+pub struct Column<'a> {
+    pub alias: &'a str,
+    pub name: &'a str,
+    pub ty: &'a str,
+}
+impl Sql<'_> {
+    pub fn authorized_ids(
+        &self,
+        actor: GroundTerm,
+        action: &str,
+        ty: &str,
+        inputs: &Inputs,
+    ) -> Result<Statement, String> {
+        self.0.0.prepare(&inputs.request(
+            "authorize",
+            vec![
+                Argument::Bound(actor),
+                action_arg(action),
+                Argument::Free(ty.into()),
+            ],
+            Mode::Bindings,
+        ))
+    }
+    pub fn is_authorized(
+        &self,
+        actor: GroundTerm,
+        action: &str,
+        resource: Column<'_>,
+        inputs: &Inputs,
+        correlated: bool,
+    ) -> Result<Statement, String> {
+        if !correlated {
+            let mut stmt = self.authorized_ids(actor, action, resource.ty, inputs)?;
+            let collation = if matches!(resource.ty, "int" | "boolean") {
+                ""
+            } else {
+                " COLLATE BINARY"
+            };
+            stmt.sql = format!(
+                "{}.{}{collation} IN ({})",
+                sqlite::quote(resource.alias),
+                sqlite::quote(resource.name),
+                stmt.sql
+            );
+            return Ok(stmt);
+        }
+        let mut request = inputs.request(
+            "authorize",
+            vec![
+                Argument::Bound(actor),
+                action_arg(action),
+                Argument::Outer(resource.ty.into()),
+            ],
+            Mode::Check,
+        );
+        request
+            .outer
+            .insert(2, (resource.alias.into(), resource.name.into()));
+        request.correlated = true;
+        self.fragment(&request)
+    }
+    pub fn with_table(
+        &self,
+        actor: GroundTerm,
+        action: &str,
+        resource: Column<'_>,
+        table: &str,
+        inputs: &Inputs,
+    ) -> Result<Statement, String> {
+        let mut request = inputs.request(
+            "authorize",
+            vec![
+                Argument::Bound(actor),
+                action_arg(action),
+                Argument::Outer(resource.ty.into()),
+            ],
+            Mode::Check,
+        );
+        request
+            .outer
+            .insert(2, (resource.alias.into(), resource.name.into()));
+        request.correlated = true;
+        self.0.0.validate_inputs(&request)?;
+        let mut plan = plan::build(&self.0.0.program, &request, plan::DialectProfile::SQLITE)?;
+        crate::root::elide(&self.0.0.program, &mut plan, table, resource)?;
+        Ok(Statement {
+            sql: format!("({})", sqlite::emit(&plan)),
+            params: plan.params,
+            columns: plan.columns,
+        })
+    }
+    /// Reuse a single authorization relation when several actions are projected
+    /// against the same host pair. The host supplies the action slots separately.
+    pub fn paired_actions(
+        &self,
+        actor: Column<'_>,
+        resource: Column<'_>,
+        inputs: &Inputs,
+        actions: &[&str],
+    ) -> Result<Statement, String> {
+        let request = inputs.request(
+            "authorize",
+            vec![
+                Argument::Free(actor.ty.into()),
+                Argument::Free("string".into()),
+                Argument::Free(resource.ty.into()),
+            ],
+            Mode::Bindings,
+        );
+        let mut known = actions
+            .iter()
+            .filter(|a| plan::known_action(&self.0.0.program, a))
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>();
+        known.sort();
+        known.dedup();
+        self.0.0.prepare_scope(&request, Scope::Actions(known))
+    }
+
+    /// Test a host pair against an uncorrelated set of allowed actor/resource rows.
+    pub fn paired_membership(
+        &self,
+        actor: Column<'_>,
+        action: &str,
+        resource: Column<'_>,
+        inputs: &Inputs,
+        offset: usize,
+    ) -> Result<Statement, String> {
+        let request = inputs.request(
+            "authorize",
+            vec![
+                Argument::Free(actor.ty.into()),
+                action_arg(action),
+                Argument::Free(resource.ty.into()),
+            ],
+            Mode::Bindings,
+        );
+        let mut stmt = self.offset_statement(&request, offset)?;
+        let operand = |c: Column<'_>| {
+            format!(
+                "{}.{} COLLATE BINARY",
+                sqlite::quote(c.alias),
+                sqlite::quote(c.name)
+            )
+        };
+        stmt.sql = format!(
+            "({}, {}) IN ({})",
+            operand(actor),
+            operand(resource),
+            stmt.sql
+        );
+        Ok(stmt)
+    }
+
+    pub fn paired(
+        &self,
+        actor: Column<'_>,
+        action: &str,
+        resource: Column<'_>,
+        inputs: &Inputs,
+        traversal: Option<String>,
+    ) -> Result<Statement, String> {
+        self.paired_at(actor, action, resource, inputs, traversal, 0)
+    }
+    /// Compose a second fragment after the given number of occupied SQLite bind slots.
+    pub fn paired_at(
+        &self,
+        actor: Column<'_>,
+        action: &str,
+        resource: Column<'_>,
+        inputs: &Inputs,
+        traversal: Option<String>,
+        offset: usize,
+    ) -> Result<Statement, String> {
+        let mut request = inputs.request(
+            "authorize",
+            vec![
+                Argument::Outer(actor.ty.into()),
+                action_arg(action),
+                Argument::Outer(resource.ty.into()),
+            ],
+            Mode::Check,
+        );
+        request
+            .outer
+            .insert(0, (actor.alias.into(), actor.name.into()));
+        request
+            .outer
+            .insert(2, (resource.alias.into(), resource.name.into()));
+        request.correlated = true;
+        request.traversal = traversal;
+        let mut stmt = self.offset_statement(&request, offset)?;
+        stmt.sql = format!("({})", stmt.sql);
+        Ok(stmt)
+    }
+    fn offset_statement(&self, request: &Request, offset: usize) -> Result<Statement, String> {
+        if offset == 0 {
+            return self.0.0.prepare(request);
+        }
+        self.0.0.validate_inputs(request)?;
+        if offset > 32766 {
+            return Err("Too many SQLite parameters".into());
+        }
+        let mut plan = plan::build_scoped(
+            &self.0.0.program,
+            request,
+            plan::DialectProfile::SQLITE,
+            offset * 65536,
+        )?;
+        if plan.params.len() + offset > 32766 {
+            return Err("Too many SQLite parameters".into());
+        }
+        plan.offset_binds(offset);
+        Ok(Statement {
+            sql: sqlite::emit(&plan),
+            params: plan.params,
+            columns: plan.columns,
+        })
+    }
+    fn fragment(&self, request: &Request) -> Result<Statement, String> {
+        let mut stmt = self.0.0.prepare(request)?;
+        stmt.sql = format!("({})", stmt.sql);
+        Ok(stmt)
+    }
+}
