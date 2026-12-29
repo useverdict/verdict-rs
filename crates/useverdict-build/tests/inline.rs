@@ -11,11 +11,10 @@ fn opaque_sql_is_preserved() {
 #[test]
 fn nested_where_cannot_hide_outer_or() {
     let sql = "SELECT d.id FROM docs d WHERE EXISTS (SELECT 1 WHERE true) OR verdict.is_authorized(User($1), 'read', Doc(d.id))";
-    assert!(
-        inline_sql(POLICY, sql)
-            .unwrap_err()
-            .contains("unparenthesized-or-guard")
-    );
+    assert!(matches!(
+        inline_sql(POLICY, sql),
+        Err(useverdict_build::sqlgen::Error::Lint { code, .. }) if code == "unparenthesized-or-guard"
+    ));
 }
 #[test]
 fn grant_table_cannot_be_shadowed() {
@@ -26,14 +25,105 @@ fn grant_table_cannot_be_shadowed() {
 
 #[test]
 fn compatible_actions_share_their_sql() {
-    let policy = r#"@database("postgres"); @table("grants", actor:"text", doc:"text") declare grant(User, Doc); allow(u,"read",d) if grant(u,d); allow(u,"view",d) if grant(u,d);"#;
+    use useverdict::{
+        GroundTerm, Inputs, Value,
+        plan::{Argument, Mode},
+    };
+    let policy = r#"@database("postgres");
+        @table("grants", actor:"text", doc:"text") declare grant(User, Doc);
+        @table("shares", actor:"text", doc:"text") declare share(User, Doc);
+        allow(u,"read",d) if grant(u,d);
+        allow(u,"view",d) if share(u,d);
+        deny(u,"view",d) if grant(u,d);"#;
+    let client = useverdict::GeneralClient::postgres(policy).unwrap();
+    let request = |action: &str| {
+        let identity = |ty: &str| {
+            Argument::Bound(GroundTerm::Identity {
+                type_name: ty.into(),
+                id: "id".into(),
+            })
+        };
+        let mut request = Inputs::default().request(
+            "authorize",
+            vec![
+                identity("User"),
+                Argument::Bound(GroundTerm::Constant(Value::String(action.into()))),
+                identity("Doc"),
+            ],
+            Mode::Check,
+        );
+        request.shared_action = true;
+        request
+    };
+    let read = client.prepare(&request("read")).unwrap();
+    let view = client.prepare(&request("view")).unwrap();
+    assert_eq!(read.sql, view.sql);
+    assert!(read.sql.contains("grants") && read.sql.contains("shares"));
+    assert!(read.params.contains(&Value::String("read".into())));
+    assert!(view.params.contains(&Value::String("view".into())));
+
+    let variable = useverdict::GeneralClient::postgres(
+        r#"@database("postgres");
+        @table("permissions", actor:"text", action:"text", doc:"text") declare permission(User, string, Doc);
+        allow(u,a,d) if permission(u,a,d);"#,
+    ).unwrap();
+    let plan = |action| {
+        useverdict::plan::build(
+            variable.program(),
+            &request(action),
+            useverdict::plan::DialectProfile::POSTGRES,
+        )
+        .unwrap()
+    };
+    let read_plan = plan("read");
+    let view_plan = plan("view");
+    assert_eq!(read_plan.body, view_plan.body);
+    assert_eq!(read_plan.origins, view_plan.origins);
+    assert!(read_plan.params.contains(&Value::String("read".into())));
+    assert!(view_plan.params.contains(&Value::String("view".into())));
+
+    let delegated = useverdict::GeneralClient::postgres(
+        r#"@database("postgres");
+        @table("grants", actor:"text", doc:"text") declare grant(User, Doc);
+        @table("shares", actor:"text", doc:"text") declare share(User, Doc);
+        @table("parents", child:"text", parent:"text") declare parent(Doc, Doc);
+        @table("permissions", actor:"text", action:"text", doc:"text") declare dynamic(User, string, Doc);
+        permission(u,"read",d) if grant(u,d);
+        permission(u,"read",d) if parent(d,p) and permission(u,"read",p);
+        permission(u,"write",d) if grant(u,d);
+        permission(u,"view",d) if share(u,d);
+        permission(u,a,d) if dynamic(u,a,d);
+        allow(u,a,d) if permission(u,a,d);"#,
+    )
+    .unwrap();
+    let read = delegated.prepare(&request("read")).unwrap();
+    let write = delegated.prepare(&request("write")).unwrap();
+    let view = delegated.prepare(&request("view")).unwrap();
+    assert!(read.sql.contains("WITH RECURSIVE"));
+    assert!(!write.sql.contains("WITH"));
+    assert_eq!(write.sql, view.sql);
+    assert!(write.sql.contains("grants") && write.sql.contains("shares"));
+    assert!(write.params.contains(&Value::String("write".into())));
+    let unknown = delegated.prepare(&request("custom")).unwrap();
+    assert!(unknown.sql.contains("permissions"));
+    assert!(!unknown.sql.contains("parents"));
+    assert!(unknown.params.contains(&Value::String("custom".into())));
+    let other = delegated.prepare(&request("other")).unwrap();
+    assert_eq!(unknown.sql, other.sql);
+    assert!(other.params.contains(&Value::String("other".into())));
+
     let generated =
         useverdict_build::generate(policy, useverdict_build::ModeSelection::Shared, &[]).unwrap();
-    let sql = generated
-        .split("sql:")
-        .skip(1)
-        .map(|s| s.split(",params:").next().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(sql.len(), 2);
-    assert_eq!(sql[0], sql[1]);
+    assert_eq!(generated.matches("const SQL_").count(), 3);
+    for action in ["read", "view"] {
+        let check = generated
+            .split_once(&format!("fn check_user_{action}_doc("))
+            .unwrap()
+            .1
+            .split_once("pub fn authorize_")
+            .unwrap()
+            .0;
+        assert!(check.contains("statement(SQL_0,"));
+        assert!(check.contains(&format!("{action:?}")));
+    }
 }

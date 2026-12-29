@@ -38,14 +38,14 @@ impl Inputs {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
     Full,
     Positive,
     Actions(Vec<String>),
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Shape {
     scope: Scope,
     predicate: String,
@@ -106,7 +106,6 @@ impl Shape {
         }
     }
 }
-#[derive(Clone)]
 struct Template {
     sql: String,
     columns: Vec<String>,
@@ -116,8 +115,7 @@ struct Template {
 pub struct GeneralClient {
     pub(crate) program: Arc<Program>,
     shared: bool,
-    frozen: bool,
-    cache: Arc<Mutex<BTreeMap<Shape, Template>>>,
+    cache: Arc<Mutex<BTreeMap<Shape, Arc<Template>>>>,
 }
 impl GeneralClient {
     pub fn new(source: &str) -> Result<Self, String> {
@@ -126,7 +124,6 @@ impl GeneralClient {
         Ok(Self {
             program: Arc::new(program),
             shared: false,
-            frozen: false,
             cache: Default::default(),
         })
     }
@@ -191,7 +188,7 @@ impl GeneralClient {
     fn prepare_scope(&self, request: &Request, scope: Scope) -> Result<Statement, String> {
         self.validate_inputs(request)?;
         let mut shared_request;
-        let request = if self.shared && request.predicate == "authorize" {
+        let request = if self.shared && !request.shared_action && request.predicate == "authorize" {
             shared_request = request.clone();
             shared_request.shared_action = true;
             &shared_request
@@ -208,9 +205,6 @@ impl GeneralClient {
         let template = match cached {
             Some(template) => template,
             None => {
-                if self.frozen {
-                    return Err("Missing precompiled statement".into());
-                }
                 let filtered;
                 let program = match &key.scope {
                     Scope::Full => self.program.as_ref(),
@@ -219,15 +213,27 @@ impl GeneralClient {
                         &filtered
                     }
                 };
-                let plan = plan::build(program, request, self.profile())?;
-                let template = Template {
+                let (plan, group) = plan::build_grouped(program, request, self.profile(), 0)?;
+                let template = Arc::new(Template {
                     sql: self.emit(&plan),
                     columns: plan.columns,
                     origins: plan.origins,
-                };
+                });
                 let mut cache = self.cache.lock().map_err(|_| "Cache lock failed")?;
                 if cache.len() >= 256 {
                     cache.clear();
+                }
+                // Index the same template by its policy-owned actions so a
+                // cache hit never needs to traverse the dependency graph.
+                if let Some(actions) = group {
+                    for action in actions {
+                        if cache.len() >= 256 {
+                            break;
+                        }
+                        let mut alias = key.clone();
+                        alias.action = Some(action);
+                        cache.insert(alias, template.clone());
+                    }
                 }
                 cache.insert(key, template.clone());
                 template
@@ -239,9 +245,9 @@ impl GeneralClient {
             .map(|origin| origin.resolve(request).ok_or("Missing input".to_string()))
             .collect::<Result<_, _>>()?;
         Ok(Statement {
-            sql: template.sql,
+            sql: template.sql.clone(),
             params,
-            columns: template.columns,
+            columns: template.columns.clone(),
         })
     }
 
@@ -451,11 +457,6 @@ impl AuthorizationClient {
     pub fn postgres(source: &str) -> Result<Self, String> {
         Ok(Self(GeneralClient::postgres(source)?))
     }
-    /// Prevent surprises at execution time when the catalog was prepared ahead of time.
-    pub fn freeze(mut self) -> Self {
-        self.0.frozen = true;
-        self
-    }
     pub fn shared(mut self) -> Self {
         self.0.shared = true;
         self.0.cache = Default::default();
@@ -622,6 +623,7 @@ impl Sql<'_> {
             .outer
             .insert(2, (resource.alias.into(), resource.name.into()));
         request.correlated = true;
+        request.shared_action = self.0.0.shared;
         self.0.0.validate_inputs(&request)?;
         let mut plan = plan::build(&self.0.0.program, &request, self.0.0.profile())?;
         crate::root::elide(&self.0.0.program, &mut plan, table, resource)?;
@@ -668,7 +670,7 @@ impl Sql<'_> {
         inputs: &Inputs,
         offset: usize,
     ) -> Result<Statement, String> {
-        let request = inputs.request(
+        let mut request = inputs.request(
             "authorize",
             vec![
                 Argument::Free(actor.ty.into()),
@@ -677,6 +679,7 @@ impl Sql<'_> {
             ],
             Mode::Bindings,
         );
+        request.shared_action = self.0.0.shared;
         let mut stmt = self.offset_statement(&request, offset)?;
         let operand = |c: Column<'_>| {
             format!(
@@ -736,6 +739,7 @@ impl Sql<'_> {
             .insert(2, (resource.alias.into(), resource.name.into()));
         request.correlated = true;
         request.traversal = traversal;
+        request.shared_action = self.0.0.shared;
         let mut stmt = self.offset_statement(&request, offset)?;
         stmt.sql = format!("({})", stmt.sql);
         Ok(stmt)

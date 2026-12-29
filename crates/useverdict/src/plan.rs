@@ -272,14 +272,14 @@ fn compound(mut arms: Vec<Query>, all: bool) -> Query {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Slot {
-    unknown_action: bool,
+    actions: Option<BTreeSet<String>>,
     tag: Expr,
     value: Expr,
 }
 impl Slot {
     fn typed(ty: &str, value: Expr) -> Self {
         Self {
-            unknown_action: false,
+            actions: None,
             tag: Expr::Text(ty.into()),
             value,
         }
@@ -430,7 +430,7 @@ impl Layout {
             .iter()
             .enumerate()
             .map(|(i, ty)| Slot {
-                unknown_action: false,
+                actions: None,
                 tag: if ty.is_empty() {
                     Expr::col(alias, &format!("t{i}_tag"))
                 } else {
@@ -781,7 +781,7 @@ impl Planner<'_> {
                     Slot {
                         tag,
                         value,
-                        unknown_action: false,
+                        actions: None,
                     }
                 } else {
                     block.test(tag.eq(Expr::Text(ty.clone())));
@@ -800,8 +800,15 @@ fn accepts(atom: &Atom, demand: &Demand) -> bool {
         .zip(demand)
         .all(|((term, ty), value)| {
             let Some(value) = value else { return true };
-            if value.unknown_action && matches!(term,Term::Literal(ty,_) if ty=="string") {
-                return false;
+            if let Term::Literal(ty, action) = term {
+                if ty == "string"
+                    && value
+                        .actions
+                        .as_ref()
+                        .is_some_and(|set| !set.contains(action))
+                {
+                    return false;
+                }
             }
             if !compatible(ty, value.ty()) {
                 return false;
@@ -1891,120 +1898,8 @@ fn empty(request: &Request) -> SqlPlan {
     }
 }
 
-/// Group actions with the same direct dependency footprint. Their grants
-/// share a bound action column while unrelated recursive walks stay outside
-/// the query. Variable-action rules belong to every group.
-fn shared_program(program: &Program, action: &str) -> Option<Program> {
-    let mut groups = BTreeMap::<&str, BTreeSet<(&str, &Relation)>>::new();
-    for name in ["allow", "deny"] {
-        if let Some(def) = program.definitions.get(&(name.into(), 3)) {
-            for clause in &def.clauses {
-                if let Term::Literal(_, a) = &clause.head.terms[1] {
-                    let group = groups.entry(a).or_default();
-                    group.extend(clause.inputs().map(|(atom, _)| (name, &atom.relation)));
-                }
-            }
-        }
-    }
-    groups.get(action)?;
-    let mut filtered = program.clone();
-    for name in ["allow", "deny"] {
-        if let Some(def) = filtered.definitions.get_mut(&(name.into(), 3)) {
-            def.clauses.retain(|clause| match &clause.head.terms[1] {
-                Term::Literal(_, a) => groups.get(a.as_str()) == groups.get(action),
-                _ => true,
-            });
-        }
-    }
-    Some(filtered)
-}
-
-/// Plan a query, keeping request data separate from the reusable SQL tree.
-pub fn build(
-    program: &Program,
-    request: &Request,
-    profile: DialectProfile,
-) -> Result<SqlPlan, String> {
-    build_scoped(program, request, profile, 0)
-}
-
-pub(crate) fn build_scoped(
-    program: &Program,
-    request: &Request,
-    profile: DialectProfile,
-    namespace: usize,
-) -> Result<SqlPlan, String> {
-    let shared = if request.shared_action && request.predicate == "authorize" {
-        match request.args.get(1) {
-            Some(Argument::Bound(GroundTerm::Constant(Value::String(action))))
-                if known_action(program, action) =>
-            {
-                shared_program(program, action)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let program = shared.as_ref().unwrap_or(program);
-    let mut planner = Planner {
-        program,
-        request,
-        profile,
-        ctes: vec![],
-        origins: vec![],
-        next_alias: namespace,
-        uses: BTreeMap::new(),
-        inputs: BTreeMap::new(),
-        demands: BTreeMap::new(),
-        visiting: BTreeSet::new(),
-        reverse: BTreeMap::new(),
-        actor_gate: None,
-    };
-    let auth = request.predicate == "authorize";
-    let id = (
-        if auth {
-            "allow".into()
-        } else {
-            request.predicate.clone()
-        },
-        request.args.len(),
-    );
-    let deny = ("deny".into(), id.1);
-    let deny = (auth && program.definitions.contains_key(&deny)).then_some(deny);
-    let mut demand = vec![];
-    for (i, arg) in request.args.iter().enumerate() {
-        let mut slot = None;
-        if auth && i == 1 && id.1 == 3 {
-            if let Argument::Bound(GroundTerm::Constant(Value::String(action))) = arg {
-                if shared.is_some() {
-                    slot = planner.query_arg(i)?;
-                } else if known_action(program, action) {
-                    slot = Some(Slot::typed("string", Expr::Text(action.clone())));
-                } else if program.definitions.get(&id).is_none_or(|d| {
-                    d.mappings.is_empty()
-                        && !d.declared
-                        && d.clauses
-                            .iter()
-                            .all(|c| matches!(c.head.terms[1], Term::Literal(..)))
-                }) {
-                    return Ok(empty(request));
-                }
-            }
-        }
-        let mut slot = match slot {
-            Some(v) => Some(v),
-            None => planner.query_arg(i)?,
-        };
-        if auth && i == 1 && id.1 == 3 {
-            if let Some(slot) = &mut slot {
-                slot.unknown_action =
-                    shared.is_none() && matches!(slot.value, Expr::Bind(_) | Expr::TypedBind(..));
-            }
-        }
-        demand.push(slot);
-    }
-    let mut propagated = demand.clone();
+fn propagated_demand(request: &Request, demand: Demand) -> Demand {
+    let mut propagated = demand;
     for (i, arg) in request.args.iter().enumerate() {
         if let Argument::Free(ty) = arg {
             if !ty.is_empty() {
@@ -2026,6 +1921,188 @@ pub(crate) fn build_scoped(
             }
         }
     }
+    propagated
+}
+
+impl<'a> Planner<'a> {
+    fn new(
+        program: &'a Program,
+        request: &'a Request,
+        profile: DialectProfile,
+        namespace: usize,
+    ) -> Self {
+        Self {
+            program,
+            request,
+            profile,
+            ctes: vec![],
+            origins: vec![],
+            next_alias: namespace,
+            uses: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            demands: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+            reverse: BTreeMap::new(),
+            actor_gate: None,
+        }
+    }
+
+    // Use the same type and literal propagation as the final plan. A helper
+    // can forward the action through several calls before selecting a walk.
+    fn topology(&self, demand: Demand) -> BTreeSet<(Relation, bool)> {
+        let mut probe = Self::new(self.program, self.request, self.profile, 0);
+        probe.collect_demands(&("allow".into(), 3), demand.clone());
+        if self.program.definitions.contains_key(&("deny".into(), 3)) {
+            probe.collect_demands(&("deny".into(), 3), demand);
+        }
+        probe
+            .demands
+            .iter()
+            .filter_map(|(id, demand)| {
+                let def = self.program.definitions.get(id)?;
+                let recursive = def
+                    .clauses
+                    .iter()
+                    .any(|c| c.recursive && accepts(&c.head, demand));
+                let hoisted =
+                    !def.clauses.is_empty() && probe.uses.get(id).is_some_and(|uses| *uses > 1);
+                (recursive || hoisted).then(|| (id.clone(), recursive))
+            })
+            .collect()
+    }
+
+    fn action_group(&self, demand: &Demand) -> Option<BTreeSet<String>> {
+        if !self.request.shared_action || self.request.predicate != "authorize" {
+            return None;
+        }
+        let [
+            _,
+            Argument::Bound(GroundTerm::Constant(Value::String(action))),
+            _,
+        ] = self.request.args.as_slice()
+        else {
+            return None;
+        };
+        let candidates = self
+            .program
+            .definitions
+            .values()
+            .flat_map(|def| &def.clauses)
+            .flat_map(|clause| &clause.head.terms)
+            .filter_map(|term| match term {
+                Term::Literal(ty, value) if ty == "string" => Some(value),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if candidates.is_empty() {
+            return None;
+        }
+        // Unknown actions can match variable heads, but cannot match a
+        // policy literal. Keep the request value out of the plan and cache.
+        if !candidates.contains(action) {
+            return Some(BTreeSet::new());
+        }
+        let topology = |name: &str| {
+            let mut scoped = demand.clone();
+            scoped[1] = Some(Slot::typed("string", Expr::Text(name.into())));
+            self.topology(scoped)
+        };
+        let target = topology(action);
+        let group = candidates
+            .into_iter()
+            .filter(|name| topology(name) == target)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        // Combining otherwise compatible branches may introduce a second
+        // reference to a producer or widen a literal-constrained self edge.
+        let mut merged = demand.clone();
+        merged[1].as_mut().unwrap().actions = Some(group.clone());
+        if self.topology(merged) != target {
+            return Some([action.clone()].into());
+        }
+        Some(group)
+    }
+}
+
+/// Plan a query, keeping request data separate from the reusable SQL tree.
+pub fn build(
+    program: &Program,
+    request: &Request,
+    profile: DialectProfile,
+) -> Result<SqlPlan, String> {
+    build_scoped(program, request, profile, 0)
+}
+
+pub(crate) fn build_scoped(
+    program: &Program,
+    request: &Request,
+    profile: DialectProfile,
+    namespace: usize,
+) -> Result<SqlPlan, String> {
+    build_grouped(program, request, profile, namespace).map(|(plan, _)| plan)
+}
+
+pub(crate) fn build_grouped(
+    program: &Program,
+    request: &Request,
+    profile: DialectProfile,
+    namespace: usize,
+) -> Result<(SqlPlan, Option<BTreeSet<String>>), String> {
+    let mut planner = Planner::new(program, request, profile, namespace);
+    let auth = request.predicate == "authorize";
+    let id = (
+        if auth {
+            "allow".into()
+        } else {
+            request.predicate.clone()
+        },
+        request.args.len(),
+    );
+    let deny = ("deny".into(), id.1);
+    let deny = (auth && program.definitions.contains_key(&deny)).then_some(deny);
+    let mut demand = vec![];
+    for (i, arg) in request.args.iter().enumerate() {
+        let mut slot = None;
+        if auth && !request.shared_action && i == 1 && id.1 == 3 {
+            if let Argument::Bound(GroundTerm::Constant(Value::String(action))) = arg {
+                if known_action(program, action) {
+                    slot = Some(Slot::typed("string", Expr::Text(action.clone())));
+                } else if program.definitions.get(&id).is_none_or(|d| {
+                    d.mappings.is_empty()
+                        && !d.declared
+                        && d.clauses
+                            .iter()
+                            .all(|c| matches!(c.head.terms[1], Term::Literal(..)))
+                }) {
+                    return Ok((empty(request), None));
+                }
+            }
+        }
+        let mut slot = match slot {
+            Some(v) => Some(v),
+            None => planner.query_arg(i)?,
+        };
+        if auth && i == 1 && id.1 == 3 {
+            if let Some(slot) = &mut slot {
+                if !request.shared_action
+                    && matches!(slot.value, Expr::Bind(_) | Expr::TypedBind(..))
+                {
+                    slot.actions = Some(BTreeSet::new());
+                }
+            }
+        }
+        demand.push(slot);
+    }
+    let mut propagated = propagated_demand(request, demand.clone());
+    let group = planner.action_group(&propagated);
+    if let Some(actions) = &group {
+        let slot = propagated[1].as_mut().unwrap();
+        if actions.len() == 1 {
+            slot.value = Expr::Text(actions.first().unwrap().clone());
+        } else {
+            slot.actions = Some(actions.clone());
+        }
+    }
     if auth
         && (deny.is_none() || !profile.array_scans)
         && program.definitions.get(&id).is_none_or(|d| {
@@ -2034,7 +2111,7 @@ pub(crate) fn build_scoped(
                 && d.clauses.iter().all(|c| !accepts(&c.head, &propagated))
         })
     {
-        return Ok(empty(request));
+        return Ok((empty(request), group));
     }
     planner.collect_demands(&id, propagated.clone());
     if let Some(deny) = &deny {
@@ -2066,14 +2143,17 @@ pub(crate) fn build_scoped(
                 .ok_or_else(|| format!("Missing input {o:?}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(SqlPlan {
-        ctes: planner.ctes,
-        body,
-        recursive,
-        params,
-        origins: planner.origins,
-        columns,
-    })
+    Ok((
+        SqlPlan {
+            ctes: planner.ctes,
+            body,
+            recursive,
+            params,
+            origins: planner.origins,
+            columns,
+        },
+        group,
+    ))
 }
 
 impl SqlPlan {

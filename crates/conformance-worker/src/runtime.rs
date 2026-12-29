@@ -5,54 +5,11 @@ use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use useverdict::{
-    AuthorizationClient, Column, Fact, GroundTerm, Inputs, Predicate, Query, Term, Value,
+    AuthorizationClient, Column, GroundTerm, Inputs, Predicate, Query, Term, Value,
     sqlite::{SqliteSplitFactStore, Statement, parameter, quote},
 };
 
-fn text(v: &Json) -> Result<&str, String> {
-    v.as_str().ok_or_else(|| "Expected string".into())
-}
-fn array(v: &Json) -> Result<&[Json], String> {
-    v.as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| "Expected array".into())
-}
-fn term(v: &Json) -> Result<GroundTerm, String> {
-    Ok(match text(&v["kind"])? {
-        "identity" => GroundTerm::Identity {
-            type_name: text(&v["entityType"])?.into(),
-            id: text(&v["id"])?.into(),
-        },
-        "int" => GroundTerm::Constant(Value::Int64(
-            text(&v["value"])?.parse().map_err(|_| "Invalid integer")?,
-        )),
-        "string" => GroundTerm::Constant(Value::String(text(&v["value"])?.into())),
-        "bool" => GroundTerm::Constant(Value::Boolean(
-            v["value"].as_bool().ok_or("Invalid boolean")?,
-        )),
-        _ => return Err("Unsupported value".into()),
-    })
-}
-fn wire(v: &GroundTerm) -> Json {
-    match v {
-        GroundTerm::Identity { type_name, id } => {
-            json!({"kind":"identity","entityType":type_name,"id":id})
-        }
-        GroundTerm::Constant(Value::Int64(n)) => json!({"kind":"int","value":n.to_string()}),
-        GroundTerm::Constant(Value::String(s)) => json!({"kind":"string","value":s}),
-        GroundTerm::Constant(Value::Array(_)) => unreachable!(),
-        GroundTerm::Constant(Value::Boolean(b)) => json!({"kind":"bool","value":b}),
-    }
-}
-fn terms(v: &Json) -> Result<Vec<GroundTerm>, String> {
-    array(v)?.iter().map(term).collect()
-}
-fn fact(v: &Json) -> Result<Fact, String> {
-    Ok(Fact {
-        name: text(v.get("relation").unwrap_or(&v["predicate"]))?.into(),
-        terms: terms(&v["terms"])?,
-    })
-}
+use crate::wire::*;
 fn provision(db: &Connection, bundle: &Json) -> Result<(), String> {
     if bundle["level"] == "deductive" {
         let store = SqliteSplitFactStore::create(db)?;
@@ -128,20 +85,7 @@ fn provision(db: &Connection, bundle: &Json) -> Result<(), String> {
 
 pub fn evaluate(bundle: &Json, mode: &str) -> Result<Vec<Json>, String> {
     let policy = text(&bundle["renderedPolicyVd"])?;
-    let client = match mode {
-        "shared" | "specialized" => {
-            let selection = if mode == "shared" {
-                useverdict_build::ModeSelection::Shared
-            } else {
-                useverdict_build::ModeSelection::Specialized
-            };
-            useverdict_build::compile_catalog(policy, selection, |client| {
-                evaluate_requests(bundle, client, &mut Database::Prepare, false)?;
-                Ok(())
-            })?
-        }
-        _ => AuthorizationClient::new(policy)?,
-    };
+    let client = AuthorizationClient::new(policy)?;
     let mut db = if bundle["level"] == "deductive"
         || bundle["capabilities"]
             .as_array()
@@ -152,8 +96,12 @@ pub fn evaluate(bundle: &Json, mode: &str) -> Result<Vec<Json>, String> {
         client.general().verify_tables(&db)?;
         Database::SQLite(db)
     } else {
-        Database::Postgres(Box::new(pg::Pg::open(bundle, &client)?))
+        Database::Postgres(Box::new(pg::Pg::open(bundle)?))
     };
+    if let Database::Postgres(pg) = &mut db {
+        pg.rt
+            .block_on(client.general().verify_pg_tables(&mut pg.db))?;
+    }
     evaluate_requests(bundle, &client, &mut db, mode == "inline")
 }
 fn evaluate_requests(
@@ -207,7 +155,6 @@ fn evaluate_requests(
 }
 
 enum Database {
-    Prepare,
     SQLite(Connection),
     Postgres(Box<pg::Pg>),
 }
@@ -223,7 +170,6 @@ struct Runner<'a> {
 impl Runner<'_> {
     fn run(&mut self, stmt: &Statement) -> Result<Vec<Vec<Value>>, String> {
         let rows = match self.db {
-            Database::Prepare => return Ok(vec![]),
             Database::SQLite(db) => {
                 self.explain
                     .extend(stmt.explain(db)?.into_iter().map(Json::String));
@@ -238,30 +184,7 @@ impl Runner<'_> {
     fn operation(&mut self, op: &Json) -> Result<Json, String> {
         let kind = text(&op["kind"])?;
         if kind == "query" {
-            let mut names = vec![];
-            let mut args = vec![];
-            for arg in array(&op["args"])? {
-                if let Some(bound) = arg.get("bound") {
-                    args.push(Term::Ground(term(bound)?));
-                } else {
-                    let name = text(&arg["free"])?.to_owned();
-                    if !names.contains(&name) {
-                        names.push(name.clone());
-                    }
-                    args.push(Term::Variable {
-                        name,
-                        qualifier: arg["typeName"].as_str().map(|ty| {
-                            if ty == "bool" {
-                                "boolean".into()
-                            } else {
-                                ty.into()
-                            }
-                        }),
-                    });
-                }
-            }
-            let name = text(&op["predicate"])?.into();
-            let query = Query::new(Predicate { name, terms: args }, names.clone());
+            let query = query(op)?;
             let stmt = self.client.general().query(&query, self.inputs)?;
             let tuples = self
                 .run(&stmt)?
@@ -276,7 +199,7 @@ impl Runner<'_> {
             let mut steps = stmt.witness(&rows)?.unwrap_or_default();
             // The wire certificate accepts only positive atom derivations.
             // A true goal requiring a guard has no positive certificate.
-            if !steps.is_empty() || matches!(self.db, Database::Prepare) {
+            if !steps.is_empty() {
                 let positive = self
                     .client
                     .general()
@@ -335,7 +258,6 @@ impl Runner<'_> {
     }
 
     fn pairs(&mut self, op: &Json) -> Result<Json, String> {
-        let pairs = array(&op["pairs"])?;
         let actions = if let Some(fragments) = op["fragments"].as_array() {
             fragments
                 .iter()
@@ -344,17 +266,7 @@ impl Runner<'_> {
         } else {
             vec![text(&op["action"])?]
         };
-        let mut groups = BTreeMap::<(String, String), Vec<(GroundTerm, GroundTerm)>>::new();
-        for pair in pairs {
-            let [a, r] = array(pair)? else {
-                return Err("Expected actor and resource".into());
-            };
-            let (a, r) = (term(a)?, term(r)?);
-            groups
-                .entry((a.type_name().into(), r.type_name().into()))
-                .or_default()
-                .push((a, r));
-        }
+        let groups = pair_groups(op)?;
         let pg = self.client.general().program().database.as_deref() == Some("postgres");
         let bind = if pg { "$" } else { "?" };
         let mut tuples = vec![];
@@ -592,36 +504,30 @@ impl Runner<'_> {
         )
     }
 }
-fn groups(values: &[GroundTerm]) -> BTreeMap<&str, Vec<GroundTerm>> {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for value in values {
-        groups
-            .entry(value.type_name())
-            .or_default()
-            .push(value.clone());
-    }
-    groups
-}
-fn canonical(mut values: Vec<Vec<GroundTerm>>) -> Vec<Vec<Json>> {
-    fn rank(v: &GroundTerm) -> u8 {
-        match v {
-            GroundTerm::Constant(Value::Array(_)) => unreachable!(),
-            GroundTerm::Constant(Value::Boolean(_)) => 0,
-            GroundTerm::Constant(Value::Int64(_)) => 1,
-            GroundTerm::Constant(Value::String(_)) => 2,
-            GroundTerm::Identity { .. } => 3,
+
+pub fn query(op: &Json) -> Result<Query, String> {
+    let mut names = vec![];
+    let mut args = vec![];
+    for arg in array(&op["args"])? {
+        if let Some(bound) = arg.get("bound") {
+            args.push(Term::Ground(term(bound)?));
+        } else {
+            let name = text(&arg["free"])?.to_owned();
+            if !names.contains(&name) {
+                names.push(name.clone());
+            }
+            args.push(Term::Variable {
+                name,
+                qualifier: arg["typeName"].as_str().map(|ty| {
+                    if ty == "bool" {
+                        "boolean".into()
+                    } else {
+                        ty.into()
+                    }
+                }),
+            });
         }
     }
-    values.sort_by(|a, b| {
-        a.iter()
-            .zip(b)
-            .map(|(a, b)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)))
-            .find(|c| !c.is_eq())
-            .unwrap_or_else(|| a.len().cmp(&b.len()))
-    });
-    values.dedup();
-    values
-        .iter()
-        .map(|row| row.iter().map(wire).collect())
-        .collect()
+    let name = text(&op["predicate"])?.into();
+    Ok(Query::new(Predicate { name, terms: args }, names))
 }

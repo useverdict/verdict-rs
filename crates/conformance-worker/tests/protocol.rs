@@ -104,3 +104,20 @@ fn batch_keeps_order_and_invalid_slots_in_both_modes() {
         assert_eq!(responses[2], unsupported("a"));
     }
 }
+
+#[test]
+fn valid_batch_requires_compilation() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_conformance-worker"))
+        .arg("--aot-batch")
+        .env("CARGO", "missing-batch-compiler")
+        .env("TMPDIR", temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let frame = json!({"id":"batch","bundle":{"level":"physical-sql","capabilities":["core-mapped-pg"],"renderedPolicyVd":"allow(User:u, \"read\", Doc:d);","requests":[]}});
+    writeln!(child.stdin.as_mut().unwrap(), "{frame}").unwrap();
+    assert!(!child.wait_with_output().unwrap().status.success());
+    assert!(temp.path().read_dir().unwrap().next().is_none());
+}

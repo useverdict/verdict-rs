@@ -1,5 +1,7 @@
+mod batch;
 mod runtime;
-use serde::{Deserialize, Serialize};
+mod wire;
+use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::io::{self, BufRead, Write};
 
@@ -41,12 +43,6 @@ struct NegativeRequest<'a> {
     inline_sql: Option<&'a RawValue>,
 }
 
-#[derive(Serialize)]
-struct Batch<'a> {
-    mode: &'static str,
-    responses: &'a [serde_json::Value],
-}
-
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (negative, batch) = match args
@@ -61,38 +57,16 @@ fn main() -> io::Result<()> {
         _ => return Err(usage()),
     };
     let mut output = io::stdout().lock();
-    let mut responses = Vec::new();
-    let mut shared = Vec::new();
-    for line in io::stdin().lock().split(b'\n') {
-        let line = line?;
-        let response = evaluate(
-            &line,
-            negative,
-            if batch {
-                "specialized"
-            } else if args.len() > 1 {
-                "inline"
-            } else {
-                "dynamic"
-            },
-        );
-        if batch {
-            responses.push(response);
-            shared.push(evaluate(&line, false, "shared"));
-        } else {
-            send(&mut output, &response)?;
-        }
-    }
     if batch {
-        let modes = ["specialized", "shared"].map(|mode| Batch {
-            mode,
-            responses: if mode == "shared" {
-                &shared
-            } else {
-                &responses
-            },
-        });
-        send(&mut output, &modes)?;
+        return batch::run(&mut output);
+    }
+    for line in io::stdin().lock().split(b'\n') {
+        let response = evaluate(
+            &line?,
+            negative,
+            if args.len() > 1 { "inline" } else { "dynamic" },
+        );
+        send(&mut output, &response)?;
     }
     Ok(())
 }
@@ -104,7 +78,7 @@ fn usage() -> io::Error {
     )
 }
 
-fn send(output: &mut impl Write, response: &impl Serialize) -> io::Result<()> {
+fn send(output: &mut impl Write, response: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *output, response)?;
     output.write_all(b"\n")?;
     output.flush()
@@ -144,7 +118,7 @@ fn validate(line: &[u8]) -> Option<Value> {
     Some(json!({"id":request.id,"ok":true,"rejected":!accepted}))
 }
 
-fn run(line: &[u8], mode: &str) -> Option<Value> {
+fn parse(line: &[u8]) -> Option<(String, Value)> {
     let request = serde_json::from_slice::<WorkerRequest>(line).ok()?;
     if request.id.is_empty()
         || request.bundle.requests.iter().any(|entry| {
@@ -158,20 +132,23 @@ fn run(line: &[u8], mode: &str) -> Option<Value> {
         return None;
     }
     let value = serde_json::from_slice::<Value>(line).ok()?;
+    Some((request.id, value))
+}
+fn supported(bundle: &Value) -> bool {
+    bundle["level"] == "deductive"
+        || bundle["capabilities"].as_array().is_some_and(|caps| {
+            caps.iter()
+                .any(|v| v == "core-mapped-sqlite" || v == "core-mapped-pg")
+        })
+}
+fn unsupported(id: String) -> Value {
+    json!({"id":id,"ok":false,"error":{"code":"UNSUPPORTED_CAPABILITY","message":"UNIMPLEMENTED_SLICE4"}})
+}
+fn run(line: &[u8], mode: &str) -> Option<Value> {
+    let (id, value) = parse(line)?;
     let bundle = &value["bundle"];
-    let sqlite = bundle["capabilities"]
-        .as_array()
-        .is_some_and(|caps| caps.iter().any(|cap| cap == "core-mapped-sqlite"));
-    let id = request.id;
-    if !(bundle["level"] == "deductive"
-        || sqlite
-        || bundle["capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|v| v == "core-mapped-pg")))
-    {
-        return Some(
-            json!({"id":id,"ok":false,"error":{"code":"UNSUPPORTED_CAPABILITY","message":"UNIMPLEMENTED_SLICE4"}}),
-        );
+    if !supported(bundle) {
+        return Some(unsupported(id));
     }
     if mode == "inline"
         && useverdict::language::compile(bundle["renderedPolicyVd"].as_str()?)

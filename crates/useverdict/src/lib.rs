@@ -5,7 +5,7 @@
 //! # Execution models
 //!
 //! - **Dynamic compilation (`compiler` feature, default):** Parse and plan `.vd` policies in process, cache SQL templates by request shape, and rebind parameters per call. Use [`AuthorizationClient`] / [`GeneralClient`] for SQLite or raw [`Statement`](sqlite::Statement) generation, or [`postgres::AuthorizationClient`] / [`postgres::GeneralClient`] for async PostgreSQL.
-//! - **AOT runtime (`aot` feature, default):** Disable default features and enable `aot` plus a PostgreSQL driver feature (`sqlx-postgres`, `tokio-postgres`, or `deadpool`) to execute `useverdict-build` output. Including `$OUT_DIR/verdict.rs` via [`include_verdict!`] also requires the `macros` feature.
+//! - **Compiler-free AOT runtime (`aot` feature, default):** Disable default features and enable `aot` plus a PostgreSQL driver feature (`sqlx-postgres`, `tokio-postgres`, or `deadpool`) to execute `useverdict-build` output without bundling the `.vd` compiler. Generated clients use [`aot::Request`] (`postgres::Pending<T, aot::Error>`), [`aot::Error`], [`aot::Column`], and [`aot::verify_tables`]. Including `$OUT_DIR/verdict.rs` via [`include_verdict!`] also requires the `macros` feature.
 //!
 //! # PostgreSQL quick start
 //!
@@ -40,32 +40,29 @@
 //! }
 //! ```
 //!
-//! Async PostgreSQL methods return [`postgres::Pending<T>`], borrowing a [`postgres::PgExecutor`] only when bound via [`with_tx`](postgres::Pending::with_tx) or [`with_connection`](postgres::Pending::with_connection) and awaited.
+//! Async PostgreSQL methods return [`postgres::Pending<T, E>`], borrowing a [`postgres::PgExecutor`] only when bound via [`with_tx`](postgres::Pending::with_tx) or [`with_connection`](postgres::Pending::with_connection) and awaited (or owned via [`with_pool`](postgres::Pending::with_pool)). Call [`into_statement`](postgres::Pending::into_statement) to extract the prepared [`postgres::Statement`] directly.
 //!
 //! Emitted PostgreSQL queries compare `text` and `varchar` columns with `COLLATE "C"`; index mapped text columns with `COLLATE "C"` so PostgreSQL can use B-tree indexes.
 //!
 //! # SQL fragment composition and macros
 //!
-//! - With `sqlx-postgres`, [`VerdictQueryBuilderExt::push_verdict`] appends a [`Statement`](postgres::Statement) from [`AuthorizationClient::sql`] into a `sqlx::QueryBuilder<'_, sqlx::Postgres>`, renumbering `$1, $2, ...` placeholders and reusing slots for repeated references while skipping quoted strings, dollar-quoted blocks, and comments.
-//! - With `macros` (default), derive [`VerdictId`] on single-field tuple structs (`String`, `&'a str`, or `uuid::Uuid`) and [`VerdictRow`] on named-field structs for [`GeneralClient::query_as`] / [`postgres::GeneralClient::query_as`], or use [`verdict_id!`], [`verdict_fact!`], [`verdict_query!`], and (with `aot`) [`include_verdict!`].
+//! - [`postgres::Statement::append_fragment`] appends a compiled fragment onto a host [`postgres::Statement`], shifting `$1, $2, ...` bind slots past existing parameters while skipping quoted strings, dollar-quoted blocks, and comments.
+//! - With `sqlx-postgres`, `VerdictQueryBuilderExt::push_verdict` appends a [`Statement`](postgres::Statement) (supporting scalar and typed non-empty array bindings) into a `sqlx::QueryBuilder<'_, sqlx::Postgres>`, renumbering `$1, $2, ...` placeholders and reusing slots for repeated references.
+//! - With `macros` (default), derive [`VerdictId`] on single-field tuple structs (`String`, `&'a str`, or `uuid::Uuid`) and [`VerdictRow`] on named-field structs for `GeneralClient::query_as` / [`postgres::GeneralClient::query_as`], or use [`verdict_id!`], [`verdict_fact!`], [`verdict_query!`], and (with `aot`) [`include_verdict!`].
 //!
 //! # Feature flags
 //!
 //! - `compiler` *(default)* — `.vd` frontend, Clause IR, `SqlPlan` planner, SQLite/PostgreSQL emitters, and dynamic clients (implies `aot`).
-//! - `aot` *(default)* — runtime `Statement`, `postgres::Pending`, and `postgres::PgExecutor`.
+//! - `aot` *(default)* — compiler-free runtime: [`aot`] (`Error`, `Request`, `Column`, `TableMismatch`, `verify_tables`), [`postgres::Statement::append_fragment`], [`postgres::Pending`], and [`postgres::PgExecutor`].
 //! - `macros` *(default)* — `#[derive(VerdictId)]`, `#[derive(VerdictRow)]`, [`verdict_id!`], [`verdict_fact!`], [`verdict_query!`], and (with `aot`) [`include_verdict!`].
-//! - `sqlx-postgres` — [`postgres::PgExecutor`] for `sqlx::PgConnection`, `sqlx::Transaction`, and `sqlx::PgPool`, plus [`VerdictQueryBuilderExt`] and `verify_pg_tables`.
+//! - `sqlx-postgres` — [`postgres::PgExecutor`] for `sqlx::PgConnection`, `sqlx::Transaction`, and `sqlx::PgPool`, plus `VerdictQueryBuilderExt` and `verify_pg_tables`.
 //! - `tokio-postgres` — [`postgres::PgExecutor`] for `tokio_postgres::Client` and `tokio_postgres::Transaction`.
 //! - `deadpool` — enables `tokio-postgres` plus [`postgres::PgExecutor`] for `deadpool_postgres::Pool` and `deadpool_postgres::Transaction`.
 //! - `rusqlite` / `sqlx-sqlite` — sync (`rusqlite`) or async (`sqlx`) SQLite execution and table verification.
-//! - `uuid` — `uuid::Uuid` support in [`IdentityRef::from_uuid`], [`verdict_id!`], and [`FromVerdictTerm`].
+//! - `uuid` — `uuid::Uuid` support in `IdentityRef::from_uuid`, [`verdict_id!`], and [`FromVerdictTerm`].
 //! - `chrono`, `time`, `jiff` — [`ToVerdictTerm`] / [`FromVerdictTerm`] encoded as Unix epoch milliseconds (`Value::Int64`).
 //!
-//! # Limitations
-//!
-//! - [`VerdictQueryBuilderExt::push_verdict`] accepts scalar bindings only and rejects [`Value::Array`] parameters; use [`postgres::bind`] or [`postgres::PgExecutor`] for array-bearing statements.
-//! - [`AuthorizationClient::shared`] parameterizes the action bind, but emitted SQL currently still includes some action-specific dependency slices.
-//! - Public APIs currently return `Result<_, String>` (`0.1.0-alpha.0`).
+//! Generated AOT clients return structured [`aot::Error`] values; dynamic `compiler` clients currently return `Result<_, String>`.
 extern crate self as useverdict;
 mod value;
 pub use value::*;
@@ -73,6 +70,8 @@ pub use value::*;
 mod macros;
 #[cfg(feature = "macros")]
 pub use useverdict_macros::{VerdictId, VerdictRow};
+#[cfg(feature = "aot")]
+pub mod aot;
 #[cfg(feature = "compiler")]
 pub mod clause;
 #[cfg(feature = "compiler")]

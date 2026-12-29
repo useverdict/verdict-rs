@@ -9,20 +9,20 @@ pub type Rows = Vec<Vec<Value>>;
 pub trait PgExecutor: Send {
     fn execute<'a>(&'a mut self, stmt: &'a Statement) -> PgFuture<'a, Rows>;
 }
-type Decode<T> = Box<dyn FnOnce(&Statement, Rows) -> Result<T, String> + Send>;
-pub struct Pending<T> {
-    statement: Result<Statement, String>,
-    decode: Decode<T>,
+type Decode<T, E> = Box<dyn FnOnce(&Statement, Rows) -> Result<T, E> + Send>;
+pub struct Pending<T, E = String> {
+    statement: Result<Statement, E>,
+    decode: Decode<T, E>,
     executor: Option<Box<dyn PgExecutor>>,
 }
-pub struct Bound<'a, T> {
-    pending: Pending<T>,
+pub struct Bound<'a, T, E = String> {
+    pending: Pending<T, E>,
     executor: &'a mut dyn PgExecutor,
 }
-impl<T> Pending<T> {
+impl<T, E> Pending<T, E> {
     pub fn new(
-        statement: Result<Statement, String>,
-        decode: impl FnOnce(&Statement, Rows) -> Result<T, String> + Send + 'static,
+        statement: Result<Statement, E>,
+        decode: impl FnOnce(&Statement, Rows) -> Result<T, E> + Send + 'static,
     ) -> Self {
         Self {
             statement,
@@ -30,42 +30,53 @@ impl<T> Pending<T> {
             executor: None,
         }
     }
+    /// Extract the SQL and arguments without executing the request.
+    pub fn into_statement(self) -> Result<Statement, E> {
+        self.statement
+    }
     /// Own a clone of a pool or another executor for a directly awaitable request.
     pub fn with_pool(mut self, pool: impl PgExecutor + 'static) -> Self {
         self.executor = Some(Box::new(pool));
         self
     }
-    pub fn with_tx(self, tx: &mut impl PgExecutor) -> Bound<'_, T> {
+    pub fn with_tx(self, tx: &mut impl PgExecutor) -> Bound<'_, T, E> {
         Bound {
             pending: self,
             executor: tx,
         }
     }
-    pub fn with_connection(self, db: &mut impl PgExecutor) -> Bound<'_, T> {
+    pub fn with_connection(self, db: &mut impl PgExecutor) -> Bound<'_, T, E> {
         self.with_tx(db)
     }
 }
-impl<T: Send + 'static> IntoFuture for Pending<T> {
-    type Output = Result<T, String>;
-    type IntoFuture = PgFuture<'static, T>;
+impl<T: Send + 'static, E: From<String> + Send + 'static> IntoFuture for Pending<T, E> {
+    type Output = Result<T, E>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            let mut executor = self.executor.ok_or("Missing PostgreSQL executor")?;
-            let stmt = self.statement?;
-            let rows = executor.execute(&stmt).await?;
-            (self.decode)(&stmt, rows)
+            let mut pending = self;
+            let mut executor = pending
+                .executor
+                .take()
+                .ok_or_else(|| E::from("Missing PostgreSQL executor".to_owned()))?;
+            pending.with_connection(&mut executor).await
         })
     }
 }
-impl<'a, T: Send + 'a> IntoFuture for Bound<'a, T> {
-    type Output = Result<T, String>;
-    type IntoFuture = PgFuture<'a, T>;
+impl<'a, T: Send + 'a, E: From<String> + Send + 'a> IntoFuture for Bound<'a, T, E> {
+    type Output = Result<T, E>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let stmt = self.pending.statement?;
             let rows = self.executor.execute(&stmt).await?;
             (self.pending.decode)(&stmt, rows)
         })
+    }
+}
+impl PgExecutor for Box<dyn PgExecutor> {
+    fn execute<'a>(&'a mut self, stmt: &'a Statement) -> PgFuture<'a, Rows> {
+        (**self).execute(stmt)
     }
 }
 pub fn decision(_: &Statement, rows: Rows) -> Result<bool, String> {
@@ -312,21 +323,9 @@ mod dynamic {
             })
         }
         pub async fn verify_tables(&self, db: &mut impl PgExecutor) -> Result<(), String> {
-            for (table, name, ty) in self.0.mapped_columns() {
-                let stmt=Statement{sql:"SELECT atttypid::regtype::text FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass($1) AND attnum > 0 AND NOT attisdropped AND attname = $2".into(),params:vec![Value::String(crate::postgres::relation(table)),Value::String(name.into())],columns:vec![]};
-                let rows = db.execute(&stmt).await?;
-                let expected = match ty {
-                    "int" => "integer",
-                    "bool" => "boolean",
-                    "varchar" => "character varying",
-                    "timestamptz:s" | "timestamptz:ms" => "timestamp with time zone",
-                    s => s,
-                };
-                if rows.first().and_then(|r| r.first()) != Some(&Value::String(expected.into())) {
-                    return Err(format!("Expected {table}.{name} to be {expected}"));
-                }
-            }
-            Ok(())
+            crate::aot::verify_tables(db, self.0.mapped_columns())
+                .await
+                .map_err(|e| e.to_string())
         }
     }
 }

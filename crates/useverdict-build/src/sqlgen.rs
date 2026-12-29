@@ -6,8 +6,36 @@ use useverdict::{
     source::{arguments, tokenize, validate_inline},
 };
 
-pub fn inline_sql(policy: &str, sql: &str) -> Result<String, String> {
-    let client = AuthorizationClient::postgres(policy)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Policy(String),
+    ContextRelation,
+    InvalidSql { offset: usize, message: String },
+    Lint { offset: usize, code: String },
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Policy(s) => f.write_str(s),
+            Self::ContextRelation => f.write_str("context-relation"),
+            Self::InvalidSql { offset, message } => write!(f, "{message} at byte {offset}"),
+            Self::Lint { offset, code } => write!(f, "Unsafe host SQL [{code}] at byte {offset}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<Error> for String {
+    fn from(e: Error) -> Self {
+        e.to_string()
+    }
+}
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Self::InvalidSql { offset: 0, message }
+    }
+}
+pub fn inline_sql(policy: &str, sql: &str) -> Result<String, Error> {
+    let client = AuthorizationClient::postgres(policy).map_err(Error::Policy)?;
     expand(&client, sql, &BTreeMap::new())
 }
 /// Expand calls using the policy's logical types and the host's own bind slots.
@@ -15,7 +43,7 @@ pub fn expand(
     client: &AuthorizationClient,
     sql: &str,
     lint: &BTreeMap<String, String>,
-) -> Result<String, String> {
+) -> Result<String, Error> {
     if client
         .general()
         .program()
@@ -23,7 +51,7 @@ pub fn expand(
         .values()
         .any(|d| d.context)
     {
-        return Err("context-relation".into());
+        return Err(Error::ContextRelation);
     }
     expand_without_context(client, sql, lint)
 }
@@ -33,12 +61,14 @@ pub fn expand_without_context(
     client: &AuthorizationClient,
     sql: &str,
     lint: &BTreeMap<String, String>,
-) -> Result<String, String> {
+) -> Result<String, Error> {
     let program = client.general().program();
     if program.profile.as_deref() == Some("general")
         || !program.definitions.contains_key(&("allow".into(), 3))
     {
-        return Err("sqlgen requires the authorization profile".into());
+        return Err(Error::Policy(
+            "sqlgen requires the authorization profile".into(),
+        ));
     }
     validate_inline(program, sql)?;
     let tokens = tokenize(sql)?;
@@ -64,14 +94,22 @@ pub fn expand_without_context(
             .iter()
             .rposition(|t| *t == ";")
             .map_or(0, |i| i + 1)..];
-        check_shadowing(program, statement)?;
-        let replacement = call(client, &args, guard, scope, sql)?;
+        check_shadowing(program, statement).map_err(|message| Error::InvalidSql {
+            offset: start,
+            message,
+        })?;
+        let replacement =
+            call(client, &args, guard, scope, sql).map_err(|message| Error::InvalidSql {
+                offset: start,
+                message,
+            })?;
         check_lints(
             scope,
             &tokens[i..end],
             &replacement,
             &sql[last..start],
             lint,
+            start,
         )?;
         result.push_str(&sql[last..start]);
         result.push_str(&replacement);
@@ -357,11 +395,15 @@ fn check_lints(
     sql: &str,
     prefix: &str,
     lint: &BTreeMap<String, String>,
-) -> Result<(), String> {
+    offset: usize,
+) -> Result<(), Error> {
     let at = host
         .iter()
         .position(|t| t.as_ptr() == call[0].as_ptr())
-        .ok_or("Missing call scope")?;
+        .ok_or_else(|| Error::InvalidSql {
+            offset,
+            message: "Missing call scope".into(),
+        })?;
     let before = &host[..at];
     let uses = |s: &str| host.iter().any(|t| t.eq_ignore_ascii_case(s));
     let mut clauses = vec![""];
@@ -493,10 +535,20 @@ fn check_lints(
             continue;
         }
         match severity {
-            "error" => return Err(format!("Unsafe host SQL [{code}]")),
+            "error" => {
+                return Err(Error::Lint {
+                    offset,
+                    code: code.into(),
+                });
+            }
             "warn" => eprintln!("warning: host SQL [{code}]"),
             "off" => (),
-            _ => return Err("Invalid lint severity".into()),
+            _ => {
+                return Err(Error::InvalidSql {
+                    offset,
+                    message: "Invalid lint severity".into(),
+                });
+            }
         }
     }
     Ok(())

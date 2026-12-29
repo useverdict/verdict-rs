@@ -5,7 +5,7 @@ pub(super) struct Pg {
     pub rt: tokio::runtime::Runtime,
 }
 impl Pg {
-    pub fn open(bundle: &Json, client: &AuthorizationClient) -> Result<Self, String> {
+    pub fn open(bundle: &Json) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -101,7 +101,7 @@ impl Pg {
                     }
                 }
             }
-            client.general().verify_pg_tables(&mut db).await
+            Ok::<_, String>(())
         })?;
         Ok(Self { db, rt })
     }
@@ -110,21 +110,26 @@ impl Pg {
         stmt: &Statement,
         explain: &mut Vec<Json>,
     ) -> Result<Vec<Vec<Value>>, String> {
-        self.rt.block_on(async {
-            let rows = stmt.execute_pg(&mut self.db).await?;
-            let sql = format!("EXPLAIN (FORMAT JSON, COSTS OFF) {}", stmt.sql);
-            let row = useverdict::postgres::bind(&sql, &stmt.params)?
-                .fetch_one(&mut self.db)
-                .await
-                .map_err(|e| e.to_string())?;
-            let plans: Vec<Json> = row
-                .try_get::<Json, _>(0)
-                .map_err(|e| e.to_string())?
-                .as_array()
-                .ok_or("Expected EXPLAIN array")?
-                .clone();
-            explain.extend(plans);
-            Ok(rows)
-        })
+        self.rt.block_on(execute(&mut self.db, stmt, explain))
     }
+}
+pub(super) async fn execute(
+    db: &mut PgConnection,
+    stmt: &Statement,
+    explain: &mut Vec<Json>,
+) -> Result<Vec<Vec<Value>>, String> {
+    let rows = stmt.execute_pg(&mut *db).await?;
+    let sql = format!("EXPLAIN (FORMAT JSON, COSTS OFF) {}", stmt.sql);
+    let row = useverdict::postgres::bind(&sql, &stmt.params)?
+        .fetch_one(&mut *db)
+        .await
+        .map_err(|e| e.to_string())?;
+    let plans: Vec<Json> = row
+        .try_get::<Json, _>(0)
+        .map_err(|e| e.to_string())?
+        .as_array()
+        .ok_or("Expected EXPLAIN array")?
+        .clone();
+    explain.extend(plans);
+    Ok(rows)
 }

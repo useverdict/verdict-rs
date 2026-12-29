@@ -16,3 +16,4 @@ useverdict = { path = "../useverdict", features = ["rusqlite","sqlx-postgres"] }
 rusqlite = "0.32.1"
 tokio = { version="1",features=["rt"] }
 sqlx = {version="0.8.6",default-features=false,features=["postgres","runtime-tokio","json"]}
+tempfile = "3.27.0"

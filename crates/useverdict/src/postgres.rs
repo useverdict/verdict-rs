@@ -6,7 +6,6 @@ pub use crate::sqlite::Statement;
 mod driver;
 pub use driver::*;
 /// Quote each identifier in a policy relation independently.
-#[cfg(feature = "compiler")]
 pub(crate) fn relation(name: &str) -> String {
     name.split('.')
         .map(crate::sqlite::quote)
@@ -23,9 +22,12 @@ impl VerdictQueryBuilderExt for sqlx::QueryBuilder<'_, sqlx::Postgres> {
     /// number for subsequent references. Treat literal dollars as SQL text.
     fn push_verdict(&mut self, fragment: &Statement) -> Result<&mut Self, String> {
         let tokens = crate::sql_tokens::tokenize(&fragment.sql)?;
-        if fragment.params.iter().any(|v| matches!(v, Value::Array(_))) {
-            return Err("Expected scalar fragment bindings".into());
-        }
+        let mut bindings = fragment
+            .params
+            .iter()
+            .map(pg_binding)
+            .map(|b| b.map(Some))
+            .collect::<Result<Vec<_>, _>>()?;
         for token in &tokens {
             if let Some(n) = token
                 .strip_prefix('$')
@@ -45,28 +47,22 @@ impl VerdictQueryBuilderExt for sqlx::QueryBuilder<'_, sqlx::Postgres> {
             else {
                 continue;
             };
-            let value = fragment
-                .params
-                .get(n.wrapping_sub(1))
-                .ok_or("Unknown fragment parameter")?;
             let pos = token.as_ptr() as usize - fragment.sql.as_ptr() as usize;
             self.push(&fragment.sql[last..pos]);
             if let Some(slot) = slots.get(&n) {
                 self.push(slot);
             } else {
                 let start = self.sql().len();
-                match value {
-                    Value::String(s) => {
-                        self.push_bind(s.clone());
+                match bindings[n - 1].take().ok_or("Missing fragment parameter")? {
+                    PgBinding::Text(s) => self.push_bind(s.to_owned()),
+                    PgBinding::Integer(n) => self.push_bind(n),
+                    PgBinding::Boolean(b) => self.push_bind(b),
+                    PgBinding::Texts(v) => {
+                        self.push_bind(v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
                     }
-                    Value::Int64(n) => {
-                        self.push_bind(*n);
-                    }
-                    Value::Boolean(b) => {
-                        self.push_bind(*b);
-                    }
-                    Value::Array(_) => return Err("Expected scalar fragment bindings".into()),
-                }
+                    PgBinding::Integers(v) => self.push_bind(v),
+                    PgBinding::Booleans(v) => self.push_bind(v),
+                };
                 slots.insert(n, self.sql()[start..].to_string());
             }
             last = pos + token.len();
@@ -81,55 +77,67 @@ pub fn emit(plan: &crate::plan::SqlPlan) -> String {
 }
 
 #[cfg(feature = "sqlx-postgres")]
+enum PgBinding<'a> {
+    Text(&'a str),
+    Integer(i64),
+    Boolean(bool),
+    Texts(Vec<&'a str>),
+    Integers(Vec<i64>),
+    Booleans(Vec<bool>),
+}
+
+#[cfg(feature = "sqlx-postgres")]
+fn pg_binding(value: &Value) -> Result<PgBinding<'_>, String> {
+    Ok(match value {
+        Value::String(s) => PgBinding::Text(s),
+        Value::Int64(n) => PgBinding::Integer(*n),
+        Value::Boolean(b) => PgBinding::Boolean(*b),
+        Value::Array(items) => match items.first() {
+            Some(Value::String(_)) => PgBinding::Texts(
+                items
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => Ok(s.as_str()),
+                        _ => Err("Mixed array"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(Value::Int64(_)) => PgBinding::Integers(
+                items
+                    .iter()
+                    .map(|v| match v {
+                        Value::Int64(n) => Ok(*n),
+                        _ => Err("Mixed array"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(Value::Boolean(_)) => PgBinding::Booleans(
+                items
+                    .iter()
+                    .map(|v| match v {
+                        Value::Boolean(b) => Ok(*b),
+                        _ => Err("Mixed array"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            _ => return Err("Invalid array".into()),
+        },
+    })
+}
+#[cfg(feature = "sqlx-postgres")]
 pub fn bind<'a>(
     sql: &'a str,
     values: &'a [Value],
 ) -> Result<sqlx::query::Query<'a, sqlx::Postgres, sqlx::postgres::PgArguments>, String> {
     let mut q = sqlx::query(sql);
-    for v in values {
-        q = match v {
-            Value::String(s) => q.bind(s),
-            Value::Int64(n) => q.bind(*n),
-            Value::Boolean(b) => q.bind(*b),
-            Value::Array(items) => match items.first() {
-                Some(Value::String(_)) => q.bind(
-                    items
-                        .iter()
-                        .map(|v| {
-                            if let Value::String(s) = v {
-                                Ok(s.as_str())
-                            } else {
-                                Err("Mixed array")
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
-                Some(Value::Int64(_)) => q.bind(
-                    items
-                        .iter()
-                        .map(|v| {
-                            if let Value::Int64(n) = v {
-                                Ok(*n)
-                            } else {
-                                Err("Mixed array")
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
-                Some(Value::Boolean(_)) => q.bind(
-                    items
-                        .iter()
-                        .map(|v| {
-                            if let Value::Boolean(b) = v {
-                                Ok(*b)
-                            } else {
-                                Err("Mixed array")
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                ),
-                _ => return Err("Invalid array".into()),
-            },
+    for value in values {
+        q = match pg_binding(value)? {
+            PgBinding::Text(s) => q.bind(s),
+            PgBinding::Integer(n) => q.bind(n),
+            PgBinding::Boolean(b) => q.bind(b),
+            PgBinding::Texts(v) => q.bind(v),
+            PgBinding::Integers(v) => q.bind(v),
+            PgBinding::Booleans(v) => q.bind(v),
         };
     }
     Ok(q)
@@ -182,27 +190,8 @@ impl crate::GeneralClient {
     }
     #[cfg(feature = "sqlx-postgres")]
     pub async fn verify_pg_tables(&self, db: &mut sqlx::PgConnection) -> Result<(), String> {
-        let mut tables = std::collections::BTreeMap::new();
-        for (table, name, ty) in self.mapped_columns() {
-            if !tables.contains_key(table) {
-                let cols=sqlx::query_as::<_,(String,String)>("SELECT attname::text, atttypid::regtype::text FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass($1) AND attnum > 0 AND NOT attisdropped").bind(relation(table)).fetch_all(&mut *db).await.map_err(|e|e.to_string())?;
-                tables.insert(
-                    table,
-                    cols.into_iter()
-                        .collect::<std::collections::BTreeMap<_, _>>(),
-                );
-            }
-            let expected = match ty {
-                "int" => "integer",
-                "bool" => "boolean",
-                "varchar" => "character varying",
-                "timestamptz:s" | "timestamptz:ms" => "timestamp with time zone",
-                s => s,
-            };
-            if tables[table].get(name).map(String::as_str) != Some(expected) {
-                return Err(format!("Expected {table}.{name} to be {expected}"));
-            }
-        }
-        Ok(())
+        crate::aot::verify_tables(db, self.mapped_columns())
+            .await
+            .map_err(|e| e.to_string())
     }
 }
