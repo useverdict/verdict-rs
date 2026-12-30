@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify packaging without publishing to crates.io
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish crates.io
+    if: github.repository == 'useverdict/verdict-rs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+
+      - name: Verify tag matches crate versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys, tomllib
+
+          expected = os.environ["TAG"].removeprefix("v")
+          for crate in ("useverdict-macros", "useverdict", "useverdict-build"):
+              manifest = pathlib.Path("crates") / crate / "Cargo.toml"
+              actual = tomllib.loads(manifest.read_text())["package"]["version"]
+              if actual != expected:
+                  sys.exit(f"{manifest}: expected version {expected!r}, found {actual!r}")
+          print(f"Verified all publishable crate versions match tag v{expected}")
+          PY
+
+      - name: Verify formatting, clippy, and compiler-free AOT build
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo check -p useverdict --no-default-features --features aot,sqlx-postgres
+
+      - name: Dry-run workspace publish
+        run: cargo publish --dry-run --workspace --exclude conformance-worker
+
+      - name: Select crates.io authentication mode
+        id: auth_mode
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "$BOOTSTRAP_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        id: crates_auth
+        if: startsWith(github.ref, 'refs/tags/v') && steps.auth_mode.outputs.mode == 'oidc'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish workspace to crates.io
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates_auth.outputs.token }}
+        run: cargo publish --workspace --exclude conformance-worker
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          prerelease=''
+          case "$TAG" in v0.*|*-alpha*|*-beta*|*-rc*) prerelease=--prerelease ;; esac
+          gh release create "$TAG" --verify-tag --generate-notes $prerelease
