@@ -97,3 +97,16 @@ pub mod source;
 #[cfg(feature = "aot")]
 #[doc(hidden)]
 pub mod sql_tokens;
+
+#[cfg(feature = "compiler")]
+mod compact;
+#[cfg(feature = "compiler")]
+#[doc(hidden)]
+pub mod internal {
+    pub use crate::compact::*;
+    pub use crate::{clause, language, plan};
+    pub mod emit {
+        pub use crate::emit::{bounded as emit_sqlite_bounded, emit, postgres};
+    }
+    pub use emit::emit_sqlite_bounded;
+}

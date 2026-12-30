@@ -277,7 +277,7 @@ impl Parser {
         self.expect("(")?;
         let mut types = Vec::new();
         let mut literals = Vec::new();
-        loop {
+        while self.peek() != ")" {
             if self.next_is(":") && self.peek().starts_with(char::is_lowercase) {
                 self.identifier()?;
                 self.expect(":")?;
@@ -299,6 +299,9 @@ impl Parser {
         }
         self.expect(")")?;
         self.expect(";")?;
+        if types.is_empty() {
+            return Err("Expected at least one declared term".into());
+        }
         let relation = relation(predicate, types.len())?;
         let def = self.program.definitions.entry(relation).or_default();
         if def.declared && !context && mapping.is_none() || context && def.context {
@@ -494,7 +497,7 @@ impl Parser {
         self.expect("(")?;
         let mut terms = Vec::new();
         let mut types = Vec::new();
-        loop {
+        while self.peek() != ")" {
             let (term, ty) = self.term(true)?;
             terms.push(term);
             types.push(ty);
@@ -566,37 +569,21 @@ impl Parser {
         let mut saw_and = false;
         let mut saw_or = false;
         loop {
-            let mut conjunction = vec![Vec::new()];
+            let mut factors = Vec::new();
             loop {
-                let mut factor = if self.take("(") {
+                factors.push(if self.take("(") {
                     let nested = self.disjunction(depth + 1)?;
                     self.expect(")")?;
                     nested
                 } else {
                     vec![self.part()?]
-                };
-                if let Some(filter) = literal_group(&factor, &conjunction) {
-                    factor = vec![vec![filter]];
-                }
-                if conjunction.len() * factor.len() > 8 {
-                    factor = self.extract(factor)?;
-                }
-                conjunction = conjunction
-                    .into_iter()
-                    .flat_map(|prefix| {
-                        factor.iter().map(move |suffix| {
-                            let mut body = prefix.clone();
-                            body.extend_from_slice(suffix);
-                            body
-                        })
-                    })
-                    .collect();
+                });
                 if !self.take("and") {
                     break;
                 }
                 saw_and = true;
             }
-            arms.extend(conjunction);
+            arms.extend(self.conjoin(factors)?);
             if !self.take("or") {
                 break;
             }
@@ -606,6 +593,54 @@ impl Parser {
             return Err("parenthesize mixed conjunctions and disjunctions".into());
         }
         Ok(arms)
+    }
+    /// A positive sibling can supply a literal filter's variable on either
+    /// side of the disjunction. Fold before counting the DNF product.
+    fn conjoin(&mut self, mut factors: Vec<Arms>) -> Result<Arms, String> {
+        let supplied: BTreeSet<_> = factors
+            .iter()
+            .flat_map(|factor| {
+                let mut common: Option<BTreeSet<String>> = None;
+                for arm in factor {
+                    let names = arm
+                        .iter()
+                        .filter_map(|part| match part {
+                            Part::Join(atom) => Some(atom),
+                            _ => None,
+                        })
+                        .flat_map(|atom| &atom.terms)
+                        .filter_map(Term::variable)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>();
+                    if let Some(existing) = &mut common {
+                        existing.retain(|name| names.contains(name))
+                    } else {
+                        common = Some(names)
+                    }
+                }
+                common.unwrap_or_default()
+            })
+            .collect();
+        let mut result = vec![Vec::new()];
+        for factor in &mut factors {
+            if let Some(filter) = literal_group(factor, &supplied) {
+                *factor = vec![vec![filter]]
+            }
+            if result.len() * factor.len() > 8 {
+                *factor = self.extract(std::mem::take(factor))?
+            }
+            result = result
+                .into_iter()
+                .flat_map(|prefix| {
+                    factor.iter().map(move |suffix| {
+                        let mut arm = prefix.clone();
+                        arm.extend_from_slice(suffix);
+                        arm
+                    })
+                })
+                .collect();
+        }
+        Ok(result)
     }
     fn extract(&mut self, arms: Arms) -> Result<Arms, String> {
         let mut shared: Option<BTreeSet<String>> = None;
@@ -643,7 +678,14 @@ impl Parser {
         let negated = self.take("not");
         let part = if self.next_is("(") {
             let atom = self.atom()?;
-            if negated {
+            if atom.relation.0 == "eq" && atom.terms.len() == 2 {
+                let mut terms = atom.terms.into_iter();
+                Part::Test(Test::Compare(
+                    terms.next().unwrap(),
+                    if negated { "!=" } else { "=" }.into(),
+                    terms.next().unwrap(),
+                ))
+            } else if negated {
                 Part::Test(Test::Not(atom))
             } else {
                 Part::Join(atom)
@@ -722,7 +764,7 @@ impl Parser {
 }
 
 fn relation(name: String, arity: usize) -> Result<Relation, String> {
-    if !(1..=3).contains(&arity) {
+    if arity > 3 {
         return Err(format!("invalid predicate arity {name}/{arity}"));
     }
     Ok((name, arity))
@@ -752,7 +794,7 @@ fn resolve_where(
 
 /// Fold lateral equalities only when their variable is already supplied by a
 /// positive join. A variable introduced by equality remains an assignment.
-fn literal_group(arms: &Arms, prefix: &Arms) -> Option<Part> {
+fn literal_group(arms: &Arms, supplied: &BTreeSet<String>) -> Option<Part> {
     if arms.len() < 2 {
         return None;
     }
@@ -783,17 +825,23 @@ fn literal_group(arms: &Arms, prefix: &Arms) -> Option<Part> {
         }
     }
     let var = variable?;
-    prefix
-        .iter()
-        .all(|arm| {
-            arm.iter()
-                .any(|part| matches!(part,Part::Join(a) if a.terms.contains(var)))
-        })
+    supplied
+        .contains(var.variable()?)
         .then(|| Part::Filter(var.clone(), values))
 }
 
+/// Lower the host AST directly, sharing the parser's clause and helper construction.
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn literal_choices_before_join_fold_into_one_filter() {
+        let program =
+            super::compile(r#"declare role(string); p(x) if (x = "a" or x = "b") and role(x);"#)
+                .unwrap();
+        let clauses = &program.definitions[&("p".into(), 1)].clauses;
+        assert_eq!(clauses.len(), 1);
+        assert_eq!(clauses[0].literal_filters[0].1.len(), 2);
+    }
     #[test]
     fn bounded_disjunction_carries_shared_variable() {
         let program = super::compile(

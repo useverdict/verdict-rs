@@ -40,6 +40,7 @@ pub enum Where {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Clause {
+    pub rule_index: Option<usize>,
     pub head: Atom,
     pub joins: Vec<Atom>,
     pub tests: Vec<Test>,
@@ -134,6 +135,7 @@ impl Clause {
                 self.unbound.push(index)
             }
         }
+        let missing = |t: &Term| missing(t) && !self.head.terms.contains(t);
         for test in &self.tests {
             let invalid = match test {
                 Test::Compare(l, _, r) => missing(l) || missing(r),
@@ -177,7 +179,78 @@ impl Program {
             }
         }
         self.infer_types();
-        self.stratify()
+        self.stratify()?;
+        self.linearize_closures();
+        Ok(())
+    }
+
+    /// A binary closure can advance by one original edge at a time.
+    /// Keep every seed producer, including declared facts and derived rules.
+    fn linearize_closures(&mut self) {
+        let mut seeds = Vec::new();
+        for (id, def) in &mut self.definitions {
+            if id.1 != 2 {
+                continue;
+            }
+            let mut recursive = def.clauses.iter().filter(|c| c.recursive);
+            if recursive.next().is_none() || recursive.next().is_some() {
+                continue;
+            }
+            let mut seed = def.clone();
+            seed.clauses.retain(|c| !c.recursive);
+            let mut used = false;
+            let edge = (format!("#edge_{}", id.0), 2);
+            for clause in &mut def.clauses {
+                let [first, second] = clause.joins.as_mut_slice() else {
+                    continue;
+                };
+                if first.relation != *id
+                    || second.relation != *id
+                    || !clause.recursive
+                    || !clause.literal_filters.is_empty()
+                {
+                    continue;
+                }
+                let [Term::Var(x), Term::Var(z)] = clause.head.terms.as_slice() else {
+                    continue;
+                };
+                if x == z {
+                    continue;
+                }
+                let (left, right) = if first.terms[0] == Term::Var(x.clone()) {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let [Term::Var(a), Term::Var(y)] = left.terms.as_slice() else {
+                    continue;
+                };
+                let [Term::Var(alias), Term::Var(b)] = right.terms.as_slice() else {
+                    continue;
+                };
+                if a != x || b != z || [x, z].contains(&y) || [x, z].contains(&alias) {
+                    continue;
+                }
+                let linked = match clause.tests.as_slice() {
+                    [] => y == alias,
+                    [Test::Compare(Term::Var(l), op, Term::Var(r))] => {
+                        op == "=" && ((l == y && r == alias) || (r == y && l == alias))
+                    }
+                    _ => false,
+                };
+                if linked {
+                    right.relation = edge.clone();
+                    used = true;
+                }
+            }
+            if used {
+                for clause in &mut seed.clauses {
+                    clause.head.relation = edge.clone()
+                }
+                seeds.push((edge, seed));
+            }
+        }
+        self.definitions.extend(seeds);
     }
 
     /// Propagate a type only when all producers agree. A heterogeneous
@@ -232,7 +305,8 @@ impl Program {
                         for (term, ty) in atom.terms.iter().zip(&mut atom.types) {
                             if ty.is_empty() {
                                 if let Term::Var(v) = term {
-                                    if let Some(inferred) = known.get(v) {
+                                    if let Some(inferred) = known.get(v).filter(|ty| !ty.is_empty())
+                                    {
                                         ty.clone_from(inferred);
                                         changed = true
                                     }

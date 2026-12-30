@@ -1,4 +1,5 @@
 //! Structured relational blocks and symbolic parameter origins for a compiled request.
+mod mutual;
 use crate::clause::{Atom, Clause, Definition, Mapping, Program, Relation, Term, Test};
 use crate::{GroundTerm, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DialectProfile {
     pub native_layouts: bool,
+    pub compact_tags: bool,
     pub array_scans: bool,
     pub preserve_text_collation: bool,
     pub max_compound_terms: usize,
@@ -20,6 +22,7 @@ impl DialectProfile {
     };
     pub const SQLITE: Self = Self {
         native_layouts: true,
+        compact_tags: false,
         array_scans: false,
         preserve_text_collation: true,
         max_compound_terms: 500,
@@ -146,6 +149,8 @@ pub enum Storage {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
+    Tag(String),
+    Negate(Box<Expr>),
     Column(String, String),
     Bind(usize),
     TypedBind(usize, String, bool),
@@ -280,12 +285,12 @@ impl Slot {
     fn typed(ty: &str, value: Expr) -> Self {
         Self {
             actions: None,
-            tag: Expr::Text(ty.into()),
+            tag: Expr::Tag(ty.into()),
             value,
         }
     }
     fn ty(&self) -> &str {
-        if let Expr::Text(ty) = &self.tag {
+        if let Expr::Tag(ty) = &self.tag {
             ty
         } else {
             ""
@@ -324,16 +329,26 @@ impl Slot {
             Expr::And(vec![self.tag.clone().eq(other.tag.clone()), test])
         }
     }
-    fn restrict(&self, ty: &str) -> Expr {
+    fn restrict(&self, ty: &str, profile: DialectProfile) -> Expr {
         if ty == "primitive" {
             if self.ty().is_empty() {
-                return Expr::In(
-                    Box::new(self.tag.clone()),
-                    ["string", "int", "boolean"]
-                        .into_iter()
-                        .map(|t| Expr::Text(t.into()))
-                        .collect(),
-                );
+                if !profile.compact_tags {
+                    return Expr::In(
+                        Box::new(self.tag.clone()),
+                        ["string", "int", "boolean"]
+                            .into_iter()
+                            .map(|ty| Expr::Tag(ty.into()))
+                            .collect(),
+                    );
+                }
+                return self
+                    .tag
+                    .clone()
+                    .compare(
+                        Comparison::Ge,
+                        Expr::Integer(crate::compact::FIRST_IDENTITY_CODE),
+                    )
+                    .negate();
             }
             return if primitive(self.ty()) {
                 Expr::True
@@ -345,7 +360,7 @@ impl Slot {
             return Expr::True;
         }
         if self.ty().is_empty() {
-            self.tag.clone().eq(Expr::Text(ty.into()))
+            self.tag.clone().eq(Expr::Tag(ty.into()))
         } else {
             Expr::False
         }
@@ -434,7 +449,7 @@ impl Layout {
                 tag: if ty.is_empty() {
                     Expr::col(alias, &format!("t{i}_tag"))
                 } else {
-                    Expr::Text(ty.clone())
+                    Expr::Tag(ty.clone())
                 },
                 value: if self.uuid[i] {
                     Expr::Native(
@@ -479,6 +494,7 @@ struct Input {
     layout: Layout,
 }
 struct Planner<'a> {
+    store: Option<&'a crate::compact::StoreSnapshot>,
     program: &'a Program,
     request: &'a Request,
     profile: DialectProfile,
@@ -594,9 +610,10 @@ impl Planner<'_> {
                 .ok_or_else(|| format!("Unbound variable {name}")),
             Term::Global(name) => {
                 let ty = self
-                    .program
+                    .request
                     .globals
                     .get(name)
+                    .map(GroundTerm::type_name)
                     .ok_or_else(|| format!("Unknown global {name}"))?;
                 Ok(self.bind(Origin::Global(name.clone()), ty))
             }
@@ -770,12 +787,42 @@ impl Planner<'_> {
     fn split(&mut self, id: &Relation, def: &Definition) -> (SelectBlock, Vec<Slot>) {
         let alias = self.alias();
         let mut block = SelectBlock::default();
-        block.join(Source::Table("verdict_facts".into()), alias.clone());
-        block.test(Expr::col(&alias, "predicate").eq(Expr::Text(id.0.clone())));
+        let table = self.store.and_then(|store| {
+            store.data().tables.iter().find(|table| {
+                table.predicate.name == predicate_name(id) && table.predicate.arity == id.1
+            })
+        });
+        if let Some(table) = table {
+            block.join(Source::Table(table.table.clone()), alias.clone());
+        } else if self.store.is_some() {
+            block.test(Expr::False);
+        } else {
+            block.join(Source::Table("verdict_facts".into()), alias.clone());
+            block
+                .test(Expr::col(&alias, "predicate").eq(Expr::Text(predicate_name(id).to_owned())));
+            if id.1 < 3 {
+                block.test(Expr::IsNull(Box::new(Expr::col(
+                    &alias,
+                    &format!("t{}_typeCode", id.1),
+                ))));
+            }
+        }
         let slots = (0..id.1)
             .map(|i| {
-                let tag = Expr::col(&alias, &format!("t{i}_typeCode"));
-                let value = Expr::col(&alias, &format!("t{i}_value"));
+                let (tag, value) = if let Some(table) = table {
+                    let columns = &table.terms[i];
+                    (
+                        Expr::col(&alias, &columns.type_code),
+                        Expr::col(&alias, &columns.value),
+                    )
+                } else if self.store.is_some() {
+                    (Expr::Null, Expr::Null)
+                } else {
+                    (
+                        Expr::col(&alias, &format!("t{i}_typeCode")),
+                        Expr::col(&alias, &format!("t{i}_value")),
+                    )
+                };
                 let ty = &def.types[i];
                 if ty.is_empty() {
                     Slot {
@@ -784,13 +831,18 @@ impl Planner<'_> {
                         actions: None,
                     }
                 } else {
-                    block.test(tag.eq(Expr::Text(ty.clone())));
+                    block.test(tag.eq(Expr::Tag(ty.clone())));
                     Slot::typed(ty, value)
                 }
             })
             .collect();
         (block, slots)
     }
+}
+
+/// A closure's seed relation reads the original predicate's facts.
+fn predicate_name(id: &Relation) -> &str {
+    id.0.strip_prefix("#edge_").unwrap_or(&id.0)
 }
 
 fn accepts(atom: &Atom, demand: &Demand) -> bool {
@@ -801,11 +853,12 @@ fn accepts(atom: &Atom, demand: &Demand) -> bool {
         .all(|((term, ty), value)| {
             let Some(value) = value else { return true };
             if let Term::Literal(ty, action) = term {
-                if ty == "string"
-                    && value
-                        .actions
-                        .as_ref()
-                        .is_some_and(|set| !set.contains(action))
+                if value.actions.as_ref().is_some_and(BTreeSet::is_empty)
+                    || ty == "string"
+                        && value
+                            .actions
+                            .as_ref()
+                            .is_some_and(|set| !set.contains(action))
                 {
                     return false;
                 }
@@ -813,7 +866,15 @@ fn accepts(atom: &Atom, demand: &Demand) -> bool {
             if !compatible(ty, value.ty()) {
                 return false;
             }
-            !matches!((term,&value.value),(Term::Literal(t,s),Expr::Text(v)) if t=="string" && s!=v)
+            if let Term::Literal(ty, text) = term {
+                if matches!(
+                    value.value,
+                    Expr::Integer(_) | Expr::Boolean(_) | Expr::Text(_)
+                ) {
+                    return literal(ty, text).is_ok_and(|slot| slot.value == value.value);
+                }
+            }
+            true
         })
 }
 
@@ -995,6 +1056,42 @@ impl Planner<'_> {
         }
         live
     }
+    /// A forwarding chain with no matching head or live stored alternative
+    /// is empty. Cyclic or shared paths remain conservative.
+    fn no_producer(&self, id: &Relation, seen: &mut BTreeSet<Relation>) -> bool {
+        if !seen.insert(id.clone()) {
+            return false;
+        }
+        let Some(def) = self.program.definitions.get(id) else {
+            return false;
+        };
+        let Some(demand) = self.demands.get(id) else {
+            return false;
+        };
+        if !def.mappings.is_empty()
+            || self
+                .request
+                .context
+                .iter()
+                .any(|(name, row)| name == predicate_name(id) && row.len() == id.1)
+            || (def.declared
+                && self.store.is_none_or(|store| {
+                    store.data().tables.iter().any(|t| {
+                        t.predicate.name == predicate_name(id) && t.predicate.arity == id.1
+                    })
+                }))
+        {
+            return false;
+        }
+        def.clauses
+            .iter()
+            .filter(|c| accepts(&c.head, demand))
+            .all(|c| {
+                c.joins
+                    .iter()
+                    .any(|atom| self.no_producer(&atom.relation, seen))
+            })
+    }
     fn input(&mut self, id: &Relation) -> Result<Input, String> {
         if let Some(input) = self.inputs.get(id) {
             return Ok(input.clone());
@@ -1013,6 +1110,18 @@ impl Planner<'_> {
             .clauses
             .iter()
             .any(|c| c.recursive && accepts(&c.head, &demand));
+        if recursive {
+            if let Some(input) = self.mutual(id)? {
+                return Ok(input);
+            }
+            if def
+                .clauses
+                .iter()
+                .any(|c| c.joins.iter().filter(|a| a.relation == *id).count() > 1)
+            {
+                return Err("nonlinear-recursion".into());
+            }
+        }
         let proof = self.request.mode == Mode::Proof;
         let mut types = def.types.clone();
         for ty in &mut types {
@@ -1069,15 +1178,26 @@ impl Planner<'_> {
             let (block, slots) = self.mapped(id, mapping)?;
             arms.push(self.finish(id, &layout, block, slots, &seed_demand, (vec![], None)));
         }
-        if def.declared && self.program.database.is_none() && def.mappings.is_empty() {
+        if def.declared
+            && self.program.database.is_none()
+            && def.mappings.is_empty()
+            && self.store.is_none_or(|store| {
+                store
+                    .data()
+                    .tables
+                    .iter()
+                    .any(|t| t.predicate.name == predicate_name(id) && t.predicate.arity == id.1)
+            })
+        {
             let (block, slots) = self.split(id, def);
-            arms.push(self.finish(id, &layout, block, slots, &seed_demand, (vec![], None)));
+            let children = vec![];
+            arms.push(self.finish(id, &layout, block, slots, &seed_demand, (children, None)));
         }
         if def.context || (def.declared && self.program.database.is_none()) {
             if self.profile.array_scans {
                 let mut groups = BTreeMap::<Vec<&str>, Vec<usize>>::new();
                 for (i, (name, row)) in self.request.context.iter().enumerate() {
-                    if name == &id.0 && row.len() == id.1 {
+                    if name == predicate_name(id) && row.len() == id.1 {
                         groups
                             .entry(row.iter().map(GroundTerm::type_name).collect())
                             .or_default()
@@ -1102,7 +1222,7 @@ impl Planner<'_> {
                 }
             } else {
                 for (i, (name, row)) in self.request.context.iter().enumerate() {
-                    if name != &id.0 || row.len() != id.1 {
+                    if name != predicate_name(id) || row.len() != id.1 {
                         continue;
                     }
                     let slots = row
@@ -1150,7 +1270,11 @@ impl Planner<'_> {
                     }
                 }
             }
-            for clause in &def.clauses {
+            let mut clauses = def.clauses.iter().collect::<Vec<_>>();
+            if proof {
+                clauses.sort_by_key(|c|c.tests.iter().any(|t|matches!(t,Test::Not(a) if !self.program.definitions[&a.relation].clauses.is_empty())));
+            }
+            for clause in clauses {
                 let is_step = clause.joins.iter().any(|a| a.relation == *id);
                 if step != is_step || !accepts(&clause.head, &demand) {
                     continue;
@@ -1217,7 +1341,15 @@ impl Planner<'_> {
         let body = if recursive && self.profile.array_scans {
             recursive_body(arms, &name)
         } else {
-            compound(arms, !recursive)
+            compound(
+                arms,
+                !recursive
+                    && !def
+                        .clauses
+                        .iter()
+                        .any(|c| c.joins.iter().any(|a| a.relation == *id))
+                    && !(def.clauses.is_empty() && def.declared),
+            )
         };
         let source = if recursive || (shared && !def.clauses.is_empty()) {
             self.ctes.push(CTE {
@@ -1376,7 +1508,7 @@ impl Planner<'_> {
         for (i, slot) in slots.iter().enumerate() {
             if let Some(bound) = &demand[i] {
                 if bound.value == Expr::Null {
-                    block.test(slot.restrict(bound.ty()));
+                    block.test(slot.restrict(bound.ty(), self.profile));
                 } else if slot.value != Expr::Null {
                     block.test(slot.eq(bound));
                 }
@@ -1384,7 +1516,7 @@ impl Planner<'_> {
         }
         layout.project(&mut block, &slots);
         if layout.proof {
-            let mut values = vec![Expr::Text(id.0.clone())];
+            let mut values = vec![Expr::Text(predicate_name(id).to_owned())];
             for slot in &slots {
                 values.push(slot.tag.clone());
                 values.push(slot.value.clone());
@@ -1449,6 +1581,36 @@ impl Planner<'_> {
             let (block, slots) = self.mapped(id, mapping)?;
             arms.push(self.finish(id, &layout, block, slots, &vec![None; id.1], (vec![], None)));
         }
+        if def.declared
+            && self.store.is_some_and(|store| {
+                store
+                    .data()
+                    .tables
+                    .iter()
+                    .any(|t| t.predicate.name == predicate_name(id) && t.predicate.arity == id.1)
+            })
+        {
+            let (block, slots) = self.split(id, def);
+            let children = vec![];
+            arms.push(self.finish(id, &layout, block, slots, &demand, (children, None)));
+        }
+        for (i, (name, row)) in self.request.context.iter().enumerate() {
+            if name == predicate_name(id) && row.len() == id.1 {
+                let slots = row
+                    .iter()
+                    .enumerate()
+                    .map(|(j, v)| self.bind(Origin::Context(i, j), v.type_name()))
+                    .collect();
+                arms.push(self.finish(
+                    id,
+                    &layout,
+                    SelectBlock::default(),
+                    slots,
+                    &demand,
+                    (vec![], None),
+                ));
+            }
+        }
         for clause in &def.clauses {
             if !crate::clause::compatible(atom, &clause.head) {
                 continue;
@@ -1505,8 +1667,34 @@ impl Planner<'_> {
         block: &mut SelectBlock,
         env: &mut Env,
     ) -> Result<(Option<Expr>, Option<Expr>), String> {
-        let input = if self.visiting.contains(&atom.relation)
-            && !self.inputs.contains_key(&atom.relation)
+        let specialize = self.program.definitions[&atom.relation]
+            .clauses
+            .iter()
+            .any(|c| {
+                c.unbound
+                    .iter()
+                    .any(|&i| matches!(atom.terms[i], Term::Literal(..)))
+            })
+            && !self.program.definitions[&atom.relation]
+                .clauses
+                .iter()
+                .any(|c| c.recursive);
+        let recursive_call = self.visiting.contains(&atom.relation)
+            && self.program.definitions[&atom.relation]
+                .clauses
+                .iter()
+                .any(|c| c.recursive && crate::clause::compatible(atom, &c.head));
+        let input = if recursive_call && !self.inputs.contains_key(&atom.relation) {
+            let saved = self.demands.remove(&atom.relation);
+            self.visiting.remove(&atom.relation);
+            let inner = self.input(&atom.relation)?;
+            self.visiting.insert(atom.relation.clone());
+            if let Some(d) = saved {
+                self.demands.insert(atom.relation.clone(), d);
+            }
+            inner
+        } else if specialize
+            || (self.visiting.contains(&atom.relation) && !self.inputs.contains_key(&atom.relation))
         {
             self.acyclic_call(atom)?
         } else {
@@ -1517,7 +1705,7 @@ impl Planner<'_> {
         block.join(input.source, alias.clone());
         for (i, term) in atom.terms.iter().enumerate() {
             let slot = &slots[i];
-            block.test(slot.restrict(&atom.types[i]));
+            block.test(slot.restrict(&atom.types[i], self.profile));
             match term {
                 Term::Wildcard => (),
                 Term::Var(name) if !env.contains_key(name) => {
@@ -1543,6 +1731,11 @@ impl Planner<'_> {
     fn clause(&mut self, clause: &Clause, demand: &Demand) -> Result<Arm, String> {
         let mut block = SelectBlock::default();
         let mut env = Env::new();
+        for &i in &clause.unbound {
+            if let (Term::Var(v), Some(slot)) = (&clause.head.terms[i], &demand[i]) {
+                env.insert(v.clone(), slot.clone());
+            }
+        }
         let mut children = vec![];
         let mut path = None;
         for atom in &clause.joins {
@@ -1577,6 +1770,9 @@ impl Planner<'_> {
                         Comparison::Ne => l.eq(&r).negate(),
                         _ if !compatible(l.ty(), r.ty()) => Expr::False,
                         _ => {
+                            // Dynamic columns may carry identity tags alongside primitives.
+                            block.test(l.restrict("primitive", self.profile));
+                            block.test(r.restrict("primitive", self.profile));
                             let value = if l.ty() != "int" && l.ty() != "boolean" {
                                 l.value.collate()
                             } else {
@@ -1606,7 +1802,7 @@ impl Planner<'_> {
             let mut arms = vec![];
             for (ty, values) in options {
                 let expr = Expr::In(Box::new(slot.value.clone()), values);
-                let guard = slot.restrict(&ty);
+                let guard = slot.restrict(&ty, self.profile);
                 arms.push(if guard == Expr::True {
                     expr
                 } else {
@@ -1628,7 +1824,7 @@ impl Planner<'_> {
             } else {
                 self.term(term, &env)?
             };
-            block.test(slot.restrict(&clause.head.types[i]));
+            block.test(slot.restrict(&clause.head.types[i], self.profile));
             slots.push(slot);
         }
         Ok((block, slots, children, path))
@@ -1749,7 +1945,7 @@ impl Planner<'_> {
                         block.test(Expr::Or(vec![
                             Expr::And(vec![
                                 Expr::IsNull(Box::new(slot.value.clone())),
-                                slot.restrict(bound.ty()),
+                                slot.restrict(bound.ty(), self.profile),
                             ]),
                             slot.eq(bound),
                         ]));
@@ -1762,7 +1958,7 @@ impl Planner<'_> {
             }
             if let Argument::Free(ty) = &self.request.args[i] {
                 let ty = if ty == "bool" { "boolean" } else { ty.as_str() };
-                block.test(slot.restrict(ty));
+                block.test(slot.restrict(ty, self.profile));
                 if !self.request.candidates.is_empty() {
                     if self.profile.array_scans {
                         let candidate = self.bind(Origin::Candidates, ty);
@@ -1932,6 +2128,7 @@ impl<'a> Planner<'a> {
         namespace: usize,
     ) -> Self {
         Self {
+            store: None,
             program,
             request,
             profile,
@@ -2024,7 +2221,6 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// Plan a query, keeping request data separate from the reusable SQL tree.
 pub fn build(
     program: &Program,
     request: &Request,
@@ -2048,7 +2244,71 @@ pub(crate) fn build_grouped(
     profile: DialectProfile,
     namespace: usize,
 ) -> Result<(SqlPlan, Option<BTreeSet<String>>), String> {
+    build_for_store(program, request, profile, namespace, None)
+}
+
+/// Plan a compact split store and retain the evaluation-local type mapping.
+pub fn build_split(
+    program: &Program,
+    request: &Request,
+    store: &crate::compact::StoreSnapshot,
+) -> Result<(SqlPlan, crate::compact::EvaluationCodec), String> {
+    if store
+        .data()
+        .tables
+        .iter()
+        .any(|t| t.terms.len() != t.predicate.arity)
+    {
+        return Err("Invalid predicate table arity".into());
+    }
+    let (mut plan, _) = build_for_store(
+        program,
+        request,
+        DialectProfile {
+            compact_tags: true,
+            ..DialectProfile::SQLITE
+        },
+        0,
+        Some(store),
+    )?;
+    let codec = plan.resolve_tags(&store.data().identity_codec, request)?;
+    Ok((plan, codec))
+}
+
+/// Plan against a unified SQLite fact table using its identity assignments.
+/// Retain the returned codec to decode dynamic bindings and proof witnesses.
+pub fn build_unified(
+    program: &Program,
+    request: &Request,
+    profile: DialectProfile,
+    snapshot: &crate::compact::IdentityCodecSnapshot,
+) -> Result<(SqlPlan, crate::compact::EvaluationCodec), String> {
+    if profile.array_scans {
+        return Err("Unified compact planning requires SQLite".into());
+    }
+    let (mut plan, _) = build_for_store(
+        program,
+        request,
+        DialectProfile {
+            compact_tags: true,
+            ..profile
+        },
+        0,
+        None,
+    )?;
+    let codec = plan.resolve_tags(snapshot, request)?;
+    Ok((plan, codec))
+}
+
+pub(crate) fn build_for_store<'a>(
+    program: &'a Program,
+    request: &'a Request,
+    profile: DialectProfile,
+    namespace: usize,
+    store: Option<&'a crate::compact::StoreSnapshot>,
+) -> Result<(SqlPlan, Option<BTreeSet<String>>), String> {
     let mut planner = Planner::new(program, request, profile, namespace);
+    planner.store = store;
     let auth = request.predicate == "authorize";
     let id = (
         if auth {
@@ -2063,6 +2323,23 @@ pub(crate) fn build_grouped(
     let mut demand = vec![];
     for (i, arg) in request.args.iter().enumerate() {
         let mut slot = None;
+        // Callers query allow directly. Use the same finite head
+        // literal class as the cache, while leaving the root bind intact.
+        if id.0 == "allow" && !auth && i == 1 && id.1 == 3 {
+            if let Argument::Bound(value) = arg {
+                let literal_value = match value.value() {
+                    Value::Int64(n) => Some(Expr::Integer(n)),
+                    Value::String(s) => Some(Expr::Text(s)),
+                    Value::Boolean(b) => Some(Expr::Boolean(b)),
+                    Value::Array(_) => None,
+                };
+                if let Some(literal_value) = literal_value {
+                    if program.definitions.values().flat_map(|d|&d.clauses).flat_map(|c|&c.head.terms).any(|t|matches!(t,Term::Literal(ty,v) if ty==value.type_name() && literal(ty,v).is_ok_and(|s|s.value==literal_value))){
+                        slot=Some(Slot::typed(value.type_name(),literal_value));
+                    }
+                }
+            }
+        }
         if auth && !request.shared_action && i == 1 && id.1 == 3 {
             if let Argument::Bound(GroundTerm::Constant(Value::String(action))) = arg {
                 if known_action(program, action) {
@@ -2082,7 +2359,7 @@ pub(crate) fn build_grouped(
             Some(v) => Some(v),
             None => planner.query_arg(i)?,
         };
-        if auth && i == 1 && id.1 == 3 {
+        if id.0 == "allow" && i == 1 && id.1 == 3 {
             if let Some(slot) = &mut slot {
                 if !request.shared_action
                     && matches!(slot.value, Expr::Bind(_) | Expr::TypedBind(..))
@@ -2094,6 +2371,9 @@ pub(crate) fn build_grouped(
         demand.push(slot);
     }
     let mut propagated = propagated_demand(request, demand.clone());
+    if id.0 == "allow" && !auth && id.1 == 3 {
+        demand[1] = planner.query_arg(1)?;
+    }
     let group = planner.action_group(&propagated);
     if let Some(actions) = &group {
         let slot = propagated[1].as_mut().unwrap();
@@ -2117,6 +2397,14 @@ pub(crate) fn build_grouped(
     if let Some(deny) = &deny {
         planner.collect_demands(deny, propagated);
     }
+    // A mapped denial can depend on a recursive relation even when the
+    // requested action has no grant. Preserve that dependency in PostgreSQL.
+    if id.0 == "allow"
+        && (!profile.array_scans || deny.is_none())
+        && planner.no_producer(&id, &mut BTreeSet::new())
+    {
+        return Ok((empty(request), group));
+    }
     let (mut body, columns) = planner.root(&id, deny.as_ref(), &demand)?;
     let recursive = planner
         .ctes
@@ -2124,16 +2412,19 @@ pub(crate) fn build_grouped(
         .any(|c| c.name.starts_with("verdict_walk_"));
     let mut origins = Vec::new();
     let mut map = BTreeMap::new();
-    let mut compact = |slot: &mut usize| {
+    let mut compact = |expr: &mut Expr| {
+        let (Expr::Bind(slot) | Expr::TypedBind(slot, ..)) = expr else {
+            return;
+        };
         *slot = *map.entry(*slot).or_insert_with(|| {
             origins.push(planner.origins[*slot - 1].clone());
             origins.len()
         });
     };
     for cte in &mut planner.ctes {
-        cte.body.visit_binds(&mut compact);
+        cte.body.visit_leaves(&mut compact);
     }
-    body.visit_binds(&mut compact);
+    body.visit_leaves(&mut compact);
     planner.origins = origins;
     let params = planner
         .origins
@@ -2157,51 +2448,116 @@ pub(crate) fn build_grouped(
 }
 
 impl SqlPlan {
+    /// Resolve the logical types that survive pruning against one evaluation-local
+    /// mapping. Request types also participate when a specialized slot loses its tag.
+    pub(crate) fn resolve_tags(
+        &mut self,
+        snapshot: &crate::compact::IdentityCodecSnapshot,
+        request: &Request,
+    ) -> Result<crate::compact::EvaluationCodec, String> {
+        let mut names = BTreeSet::new();
+        let mut collect = |ty: &str| {
+            if concrete(ty) && !primitive(ty) && ty != "null" && !names.contains(ty) {
+                names.insert(ty.to_owned());
+            }
+        };
+        for ty in &self.columns {
+            collect(ty);
+        }
+        for arg in &request.args {
+            match arg {
+                Argument::Bound(term) => collect(term.type_name()),
+                Argument::Free(ty) if ty == "bool" => (),
+                Argument::Free(ty) | Argument::Outer(ty) => collect(ty),
+            }
+        }
+        for term in request
+            .context
+            .iter()
+            .flat_map(|(_, row)| row)
+            .chain(request.globals.values())
+            .chain(&request.candidates)
+        {
+            collect(term.type_name());
+        }
+        self.visit_leaves(&mut |expr| {
+            if let Expr::Tag(ty) = expr {
+                collect(ty);
+            }
+        });
+        let codec = crate::compact::EvaluationCodec::from_snapshot(
+            snapshot,
+            &names.into_iter().collect::<Vec<_>>(),
+        )?;
+        let mut result = Ok(());
+        self.visit_leaves(&mut |expr| {
+            if let Expr::Tag(ty) = expr {
+                if !concrete(ty) {
+                    *expr = Expr::Null;
+                    return;
+                }
+                match codec.type_code(ty) {
+                    Ok(code) => *expr = Expr::Integer(code),
+                    Err(error) => result = Err(error),
+                }
+            }
+        });
+        result?;
+        Ok(codec)
+    }
+
+    fn visit_leaves(&mut self, visitor: &mut impl FnMut(&mut Expr)) {
+        for cte in &mut self.ctes {
+            cte.body.visit_leaves(visitor);
+        }
+        self.body.visit_leaves(visitor);
+    }
+
     /// Shift parameter indexes when embedding this plan in a larger statement.
     pub fn offset_binds(&mut self, offset: usize) {
-        let mut shift = |slot: &mut usize| *slot += offset;
-        for cte in &mut self.ctes {
-            cte.body.visit_binds(&mut shift);
-        }
-        self.body.visit_binds(&mut shift);
+        self.visit_leaves(&mut |expr| {
+            if let Expr::Bind(slot) | Expr::TypedBind(slot, ..) = expr {
+                *slot += offset;
+            }
+        });
     }
 }
 
 impl Query {
-    fn visit_binds(&mut self, visitor: &mut impl FnMut(&mut usize)) {
+    fn visit_leaves(&mut self, visitor: &mut impl FnMut(&mut Expr)) {
         match self {
             Self::Select(block) => {
                 for (e, _) in &mut block.projection {
-                    e.visit_binds(visitor);
+                    e.visit_leaves(visitor);
                 }
                 for join in &mut block.from {
                     match &mut join.source {
                         Source::Table(_) => (),
-                        Source::Derived(q) => q.visit_binds(visitor),
-                        Source::JsonEach(e) => e.visit_binds(visitor),
-                        Source::Lateral(q) => q.visit_binds(visitor),
+                        Source::Derived(q) => q.visit_leaves(visitor),
+                        Source::JsonEach(e) => e.visit_leaves(visitor),
+                        Source::Lateral(q) => q.visit_leaves(visitor),
                         Source::Unnest(es) => {
                             for e in es {
-                                e.visit_binds(visitor)
+                                e.visit_leaves(visitor)
                             }
                         }
                     }
                     for e in &mut join.on {
-                        e.visit_binds(visitor);
+                        e.visit_leaves(visitor);
                     }
                 }
                 for e in &mut block.tests {
-                    e.visit_binds(visitor);
+                    e.visit_leaves(visitor);
                 }
             }
             Self::Union { arms, .. } => {
                 for q in arms {
-                    q.visit_binds(visitor);
+                    q.visit_leaves(visitor);
                 }
             }
             Self::Values(rows) => {
                 for e in rows.iter_mut().flatten() {
-                    e.visit_binds(visitor);
+                    e.visit_leaves(visitor);
                 }
             }
         }
@@ -2209,31 +2565,31 @@ impl Query {
 }
 
 impl Expr {
-    fn visit_binds(&mut self, visitor: &mut impl FnMut(&mut usize)) {
+    fn visit_leaves(&mut self, visitor: &mut impl FnMut(&mut Expr)) {
         match self {
-            Self::Bind(slot) | Self::TypedBind(slot, ..) => visitor(slot),
-            Self::Native(e, _) | Self::Epoch(e, _) => e.visit_binds(visitor),
+            Self::Bind(_) | Self::TypedBind(..) | Self::Tag(_) => visitor(self),
+            Self::Negate(e) | Self::Native(e, _) | Self::Epoch(e, _) => e.visit_leaves(visitor),
             Self::Compare(a, _, b) | Self::ProofContains(a, b) | Self::ProofAppend(a, b) => {
-                a.visit_binds(visitor);
-                b.visit_binds(visitor);
+                a.visit_leaves(visitor);
+                b.visit_leaves(visitor);
             }
             Self::And(xs) | Self::Or(xs) | Self::JsonArray(xs) | Self::JsonConcat(xs) => {
                 for x in xs {
-                    x.visit_binds(visitor);
+                    x.visit_leaves(visitor);
                 }
             }
             Self::In(x, xs) => {
-                x.visit_binds(visitor);
+                x.visit_leaves(visitor);
                 for item in xs {
-                    item.visit_binds(visitor);
+                    item.visit_leaves(visitor);
                 }
             }
-            Self::Exists(q) => q.visit_binds(visitor),
+            Self::Exists(q) => q.visit_leaves(visitor),
             Self::Collate(x)
             | Self::Cast(x, _)
             | Self::Not(x)
             | Self::IsNull(x)
-            | Self::JsonExtract(x, _) => x.visit_binds(visitor),
+            | Self::JsonExtract(x, _) => x.visit_leaves(visitor),
             Self::True
             | Self::False
             | Self::Star

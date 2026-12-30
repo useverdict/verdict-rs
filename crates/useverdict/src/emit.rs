@@ -1,13 +1,42 @@
 //! Shared block rendering with dialect-specific scalar and scan syntax.
 use crate::plan::*;
-use crate::sqlite::quote;
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
 pub fn emit(plan: &SqlPlan) -> String {
-    Renderer { pg: false }.plan(plan)
+    Renderer {
+        pg: false,
+        limit: usize::MAX,
+    }
+    .plan(plan)
 }
 pub fn postgres(plan: &SqlPlan) -> String {
-    Renderer { pg: true }.plan(plan)
+    Renderer {
+        pg: true,
+        limit: usize::MAX,
+    }
+    .plan(plan)
+}
+pub fn bounded(plan: &SqlPlan, limit: usize) -> Result<String, String> {
+    if limit < 2 {
+        return Err(String::from("compound-limit"));
+    }
+    let renderer = Renderer { pg: false, limit };
+    for cte in &plan.ctes {
+        if let Query::Union { arms, .. } = &cte.body {
+            if arms.len() > limit
+                && renderer
+                    .recursive_start(arms, &cte.name)
+                    .is_some_and(|start| start == 0 || arms.len() - start >= limit)
+            {
+                return Err(String::from("compound-recursion"));
+            }
+        }
+    }
+    Ok(renderer.plan(plan))
 }
 struct Renderer {
+    limit: usize,
     pg: bool,
 }
 impl Renderer {
@@ -34,20 +63,48 @@ impl Renderer {
                             .join(", ")
                     ));
                 }
-                sql.push_str(&format!(" AS ({})", self.query(&cte.body)));
+                sql.push_str(&format!(" AS ({})", self.cte_body(cte)));
             }
             sql.push(' ');
         }
         sql.push_str(&self.query(&plan.body));
         sql
     }
+    fn recursive_start(&self, arms: &[Query], name: &str) -> Option<usize> {
+        arms.iter().position(|arm| matches!(arm,Query::Select(block) if block.from.iter().any(|join|matches!(&join.source,Source::Table(table) if table==name))))
+    }
+    /// SQLite requires each recursive reference at the top level of its arm.
+    fn cte_body(&self, cte: &CTE) -> String {
+        if let Query::Union { arms, all } = &cte.body {
+            if arms.len() > self.limit {
+                if let Some(start) = self.recursive_start(arms, &cte.name) {
+                    let seeds = self.compound(&arms[..start], *all);
+                    let steps = self.compound(&arms[start..], *all);
+                    let separator = if *all { " UNION ALL " } else { " UNION " };
+                    return format!("SELECT * FROM ({seeds}){separator}{steps}");
+                }
+            }
+        }
+        self.query(&cte.body)
+    }
+    fn compound(&self, arms: &[Query], all: bool) -> String {
+        let separator = if all { " UNION ALL " } else { " UNION " };
+        if arms.len() <= self.limit {
+            return arms
+                .iter()
+                .map(|q| self.query(q))
+                .collect::<Vec<_>>()
+                .join(separator);
+        }
+        let size = arms.len().div_ceil(self.limit);
+        arms.chunks(size)
+            .map(|chunk| format!("SELECT * FROM ({})", self.compound(chunk, all)))
+            .collect::<Vec<_>>()
+            .join(separator)
+    }
     fn query(&self, q: &Query) -> String {
         match q {
-            Query::Union { all, arms } => arms
-                .iter()
-                .map(|item| self.query(item))
-                .collect::<Vec<_>>()
-                .join(if *all { " UNION ALL " } else { " UNION " }),
+            Query::Union { all, arms } => self.compound(arms, *all),
             Query::Values(rows) => format!(
                 "VALUES {}",
                 rows.iter()
@@ -126,6 +183,8 @@ impl Renderer {
     }
     fn expr(&self, e: &Expr) -> String {
         match e {
+            Expr::Negate(e) => format!("-{}", self.expr(e)),
+            Expr::Tag(ty) => self.expr(&Expr::Text(ty.clone())),
             Expr::Column(a, n) if a.is_empty() => quote(n),
             Expr::Column(a, n) if n == "*" => format!("{}.*", quote(a)),
             Expr::Column(a, n) => format!("{}.{}", quote(a), quote(n)),

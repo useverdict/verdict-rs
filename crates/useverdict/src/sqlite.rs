@@ -19,16 +19,9 @@ impl Statement {
     /// Decode the first witness and return its facts in dependency order.
     /// A missing row means the goal has no proof.
     pub fn witness(&self, rows: &[Vec<Value>]) -> Result<Option<Vec<crate::Fact>>, String> {
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        let [Value::String(tree)] = row.as_slice() else {
-            return Err("Invalid proof result".into());
-        };
-        let tree = serde_json::from_str(tree).map_err(|e| e.to_string())?;
-        let mut steps = vec![];
-        proof_steps(&tree, &mut steps)?;
-        Ok(Some(steps))
+        decode_witness(rows, &|tag, value| {
+            decode_value(tag.as_str().ok_or("Invalid proof type")?, value)
+        })
     }
 
     pub fn decode(&self, raw: &[Value]) -> Result<Vec<GroundTerm>, String> {
@@ -156,8 +149,8 @@ impl<'a> SqliteSplitFactStore<'a> {
         Ok(Self { db })
     }
     pub fn insert(&self, fact: &crate::Fact) -> Result<(), String> {
-        if !(1..=3).contains(&fact.terms.len()) {
-            return Err("Expected one to three terms".into());
+        if fact.terms.len() > 3 {
+            return Err("Expected at most three terms".into());
         }
         let mut params = vec![rusqlite::types::Value::Text(fact.name.clone())];
         for term in &fact.terms {
@@ -184,13 +177,33 @@ pub fn decode_value(ty: &str, value: Value) -> Result<GroundTerm, String> {
     }
 }
 
-fn proof_steps(tree: &serde_json::Value, steps: &mut Vec<crate::Fact>) -> Result<(), String> {
+pub(crate) fn decode_witness(
+    rows: &[Vec<Value>],
+    decode: &impl Fn(&serde_json::Value, Value) -> Result<GroundTerm, String>,
+) -> Result<Option<Vec<crate::Fact>>, String> {
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let [Value::String(tree)] = row.as_slice() else {
+        return Err("Invalid proof result".into());
+    };
+    let tree = serde_json::from_str(tree).map_err(|e| e.to_string())?;
+    let mut steps = vec![];
+    proof_steps(decode, &tree, &mut steps)?;
+    Ok(Some(steps))
+}
+
+fn proof_steps(
+    decode: &impl Fn(&serde_json::Value, Value) -> Result<GroundTerm, String>,
+    tree: &serde_json::Value,
+    steps: &mut Vec<crate::Fact>,
+) -> Result<(), String> {
     let (root, children) = tree
         .as_array()
         .and_then(|nodes| nodes.split_first())
         .ok_or("Empty proof tree")?;
     for child in children {
-        proof_steps(child, steps)?;
+        proof_steps(decode, child, steps)?;
     }
     let (name, fields) = root
         .as_array()
@@ -201,7 +214,6 @@ fn proof_steps(tree: &serde_json::Value, steps: &mut Vec<crate::Fact>) -> Result
     }
     let mut terms = vec![];
     for pair in fields.chunks_exact(2) {
-        let ty = pair[0].as_str().ok_or("Invalid proof type")?;
         let value = if let Some(b) = pair[1].as_bool() {
             Value::Boolean(b)
         } else if let Some(n) = pair[1].as_i64() {
@@ -209,7 +221,7 @@ fn proof_steps(tree: &serde_json::Value, steps: &mut Vec<crate::Fact>) -> Result
         } else {
             Value::String(pair[1].as_str().ok_or("Invalid proof payload")?.into())
         };
-        terms.push(decode_value(ty, value)?);
+        terms.push(decode(&pair[0], value)?);
     }
     steps.push(crate::Fact {
         name: name.as_str().ok_or("Invalid proof predicate")?.into(),

@@ -128,6 +128,7 @@ pub(crate) fn redirect(e: &mut Expr, old: &str, new: &str) {
         Expr::Native(e, _)
         | Expr::Epoch(e, _)
         | Expr::Cast(e, _)
+        | Expr::Negate(e)
         | Expr::Not(e)
         | Expr::IsNull(e)
         | Expr::Collate(e) => redirect(e, old, new),
