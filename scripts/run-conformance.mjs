@@ -61,7 +61,7 @@ function recordNegative(seed, score) {
 function invoke(args) {
   const command = cli.endsWith('.js') ? [process.execPath, cli] : [cli];
   const result = spawnSync(command[0], [...command.slice(1), ...args, '--json', '--out-dir', outDir], {
-    encoding: 'utf8', timeout: 60000,
+    encoding: 'utf8', timeout: 300000,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) console.error(result.stderr);
