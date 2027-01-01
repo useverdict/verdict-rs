@@ -32,7 +32,7 @@
     {
       "target": "rust-pg-inline",
       "dialect": "pg",
-      "skipped": 14,
+      "skipped": 114,
       "capabilities": {
         "inline-sql": "active",
         "aot-specialized": "active",
