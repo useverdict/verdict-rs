@@ -9,20 +9,52 @@ pub(super) fn slice(
     root: &Relation,
     deny: Option<&Relation>,
     demand: &Demand,
+    request: &Request,
 ) -> Result<Option<Program>, String> {
     let literals = demand
         .iter()
-        .map(|slot| match slot.as_ref()?.value {
-            Expr::Text(ref text) if slot.as_ref()?.ty() == "string" => {
-                Some(Term::Literal("string".into(), text.clone()))
+        .enumerate()
+        .map(|(i, slot)| {
+            if program.database.is_some()
+                && request.predicate != "authorize"
+                && request.mode != Mode::Proof
+                && let Argument::Bound(GroundTerm::Constant(Value::String(text))) = &request.args[i]
+                && !text.is_empty()
+            {
+                return Some(Term::Literal("string".into(), text.clone()));
             }
-            _ => None,
+            match slot.as_ref()?.value {
+                Expr::Text(ref text) if slot.as_ref()?.ty() == "string" => {
+                    Some(Term::Literal("string".into(), text.clone()))
+                }
+                _ => None,
+            }
         })
         .collect::<Vec<_>>();
+    // A changing argument seeds the walk, but cannot specialize the
+    // recursive relation. Keep invariant literals in the state key.
+    let moving = |id: &Relation, values: &mut Vec<Option<Term>>| {
+        if request.mode == Mode::Proof || program.database.is_none() {
+            return;
+        }
+        if let Some(def) = program.definitions.get(id) {
+            for rule in &def.clauses {
+                for atom in rule.joins.iter().filter(|atom| atom.relation == *id) {
+                    for (i, (head, prior)) in rule.head.terms.iter().zip(&atom.terms).enumerate() {
+                        if matches!((head, prior), (Term::Var(a), Term::Var(b)) if a != b) {
+                            values[i] = None;
+                        }
+                    }
+                }
+            }
+        }
+    };
     let mut ids = BTreeMap::<Key, Relation>::new();
     let mut states = Vec::new();
     for id in std::iter::once(root).chain(deny) {
-        let key = (id.clone(), literals.clone());
+        let mut values = literals.clone();
+        moving(id, &mut values);
+        let key = (id.clone(), values);
         ids.insert(key.clone(), id.clone());
         states.push(key);
     }
@@ -71,14 +103,16 @@ pub(super) fn slice(
                 let target = &program.definitions[&atom.relation];
                 for (i, value) in values.iter_mut().enumerate() {
                     if target.clauses.is_empty()
-                        || target
-                            .clauses
-                            .iter()
-                            .any(|c| !matches!(c.head.terms[i], Term::Literal(..)))
+                        || (program.database.is_none()
+                            && target
+                                .clauses
+                                .iter()
+                                .any(|c| !matches!(c.head.terms[i], Term::Literal(..))))
                     {
                         *value = None;
                     }
                 }
+                moving(&atom.relation, &mut values);
                 let key = (atom.relation.clone(), values);
                 if let Some(existing) = ids.get(&key) {
                     atom.relation = existing.clone();
@@ -95,9 +129,21 @@ pub(super) fn slice(
             }
             true
         });
+        if program.database.is_some() {
+            let mut unique = Vec::new();
+            def.clauses.retain(|rule| {
+                let mut key = rule.clone();
+                key.rule_index = None;
+                if unique.contains(&key) {
+                    return false;
+                }
+                unique.push(key);
+                true
+            });
+        }
         definitions.insert(id, def);
     }
-    if !split {
+    if !split && program.database.is_none() {
         return Ok(None);
     }
     let mut result = Program {

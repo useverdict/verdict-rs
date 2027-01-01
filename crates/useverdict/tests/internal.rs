@@ -444,3 +444,53 @@ fn shared_mapped_inputs_are_inlineable() {
         assert!(sql.contains(r#"FROM "verdict_rel_0" AS "#), "{sql}");
     }
 }
+
+#[cfg(feature = "rusqlite")]
+#[test]
+fn bound_query_returns_one_empty_tuple_per_match() {
+    let client = useverdict::GeneralClient::new(
+        r#"
+        @database("sqlite")
+        @table("grants", actor: "text") declare grant(string);
+        @table("owners", actor: "text") declare owner(string);
+        access(x) if grant(x);
+        access(x) if owner(x);
+    "#,
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE grants(actor TEXT); CREATE TABLE owners(actor TEXT);
+        INSERT INTO grants VALUES ('a'), ('a'); INSERT INTO owners VALUES ('a');",
+    )
+    .unwrap();
+    for (actor, count) in [("a", 1), ("b", 0)] {
+        let request = Inputs::default().request(
+            "grant",
+            vec![Argument::Bound(GroundTerm::Constant(Value::String(
+                actor.into(),
+            )))],
+            Mode::Bindings,
+        );
+        let statement = client.prepare(&request).unwrap();
+        let rows = statement.execute(&db).unwrap();
+        assert_eq!(rows.len(), count);
+        for row in rows {
+            assert!(statement.decode(&row).unwrap().is_empty());
+        }
+    }
+    let request = Inputs::default().request(
+        "grant",
+        vec![Argument::Free("string".into())],
+        Mode::Bindings,
+    );
+    assert_eq!(
+        client
+            .prepare(&request)
+            .unwrap()
+            .execute(&db)
+            .unwrap()
+            .len(),
+        2
+    );
+}

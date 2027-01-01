@@ -132,6 +132,7 @@ impl SelectBlock {
             .iter_mut()
             .map(|(expr, _)| expr)
             .chain(&mut self.tests)
+            .chain(self.from.iter_mut().flat_map(|join| &mut join.on))
         {
             redirect(expr, old, new, arena);
         }
@@ -148,6 +149,9 @@ fn redirect(e: &mut Expr, old: &str, new: &str, arena: &Arena) {
     match e {
         Expr::Column(alias, _) | Expr::NativeColumn(alias, _) if alias == old => {
             *alias = new.into()
+        }
+        Expr::Exists(query) => {
+            redirect_query(query, old, new, arena);
         }
         Expr::Compare(a, _, b) => {
             visit(a);
@@ -172,4 +176,28 @@ fn redirect(e: &mut Expr, old: &str, new: &str, arena: &Arena) {
         | Expr::JsonExtract(e, _) => visit(e),
         _ => (),
     }
+}
+
+/// A correlated probe can refer to the projected scan from any nested arm.
+fn redirect_query(id: &mut Node, old: &str, new: &str, arena: &Arena) {
+    let mut query = arena.relation(*id);
+    match &mut query {
+        Query::Select(row) => {
+            if row.from.iter().any(|j| j.alias == old) {
+                return;
+            }
+            row.redirect(old, new, arena);
+        }
+        Query::Union { arms, .. } => {
+            for arm in arms {
+                redirect_query(arm, old, new, arena);
+            }
+        }
+        Query::Values(rows) => {
+            for expr in rows.iter_mut().flatten() {
+                redirect(expr, old, new, arena);
+            }
+        }
+    }
+    *id = arena.query(query);
 }

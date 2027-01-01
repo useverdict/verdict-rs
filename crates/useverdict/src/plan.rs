@@ -101,6 +101,8 @@ impl Origin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SqlPlan {
     pub(crate) nodes: Vec<Tree>,
+    pub(crate) mapped_sources: BTreeSet<Node>,
+    pub(crate) share_tables: bool,
     pub(crate) ctes: Vec<CTE>,
     pub(crate) body: Node,
     pub recursive: bool,
@@ -358,15 +360,12 @@ impl SelectBlock {
 /// Correlate each recursive step with a single work-table row.
 /// A single step can reference the work table directly. PostgreSQL needs
 /// a lateral compound only when several steps share that reference.
-fn recursive_body(arms: Vec<Query>, name: &str, indexed_probe: bool, arena: &Arena) -> Query {
-    if !indexed_probe
-        && arms
-            .iter()
-            .filter(
-                |arm| matches!(arm, Query::Select(block) if block.scan_position(name).is_some()),
-            )
-            .count()
-            <= 1
+fn recursive_body(arms: Vec<Query>, name: &str, arena: &Arena) -> Query {
+    if arms
+        .iter()
+        .filter(|arm| matches!(arm, Query::Select(block) if block.scan_position(name).is_some()))
+        .count()
+        <= 1
     {
         return compound(arms, false, arena);
     }
@@ -755,7 +754,9 @@ impl Arena {
 }
 struct Planner<'a> {
     store: Option<&'a crate::compact::StoreSnapshot>,
+    mapped_sources: BTreeSet<Node>,
     program: &'a Program,
+    catalog: &'a Program,
     request: &'a Request,
     profile: DialectProfile,
     ctes: Vec<CTE>,
@@ -784,6 +785,25 @@ fn head_terms(program: &Program) -> impl Iterator<Item = &Term> {
 pub(crate) fn known_action(program: &Program, action: &str) -> bool {
     head_terms(program)
         .any(|term| matches!(term, Term::Literal(ty, value) if ty == "string" && value == action))
+}
+
+/// Determine whether any grant head matches the requested types and action.
+/// A denial cannot create a grant when the positive relation is empty.
+pub(crate) fn static_denial(program: &Program, actor: &str, action: &str, resource: &str) -> bool {
+    let Some(def) = program.definitions.get(&("allow".into(), 3)) else {
+        return true;
+    };
+    if def.declared || def.context || !def.mappings.is_empty() {
+        return false;
+    }
+    let demand = vec![
+        Some(Slot::typed(actor, Expr::Null)),
+        Some(Slot::typed("string", Expr::Text(action.into()))),
+        Some(Slot::typed(resource, Expr::Null)),
+    ];
+    !def.clauses
+        .iter()
+        .any(|clause| accepts(&clause.head, &demand))
 }
 
 fn empty(request: &Request) -> SqlPlan {
@@ -819,6 +839,8 @@ fn empty(request: &Request) -> SqlPlan {
     let body = arena.query(Query::Select(block));
     SqlPlan {
         nodes: arena.into_nodes(),
+        mapped_sources: BTreeSet::new(),
+        share_tables: false,
         ctes: vec![],
         body,
         recursive: false,
@@ -863,7 +885,9 @@ impl<'a> Planner<'a> {
     ) -> Self {
         Self {
             store: None,
+            mapped_sources: BTreeSet::new(),
             program,
+            catalog: program,
             request,
             profile,
             ctes: vec![],
@@ -886,6 +910,8 @@ impl<'a> Planner<'a> {
     // can forward the action through several calls before selecting a walk.
     fn topology(&self, demand: Demand) -> BTreeSet<(Relation, bool, usize)> {
         let mut probe = Self::new(self.program, self.request, self.profile, 0);
+        // Demand slots can refer to typed input nodes from the outer planner.
+        probe.arena = Arena::from_nodes(self.arena.nodes.borrow().clone());
         probe.collect_demands(&("allow".into(), 3), demand.clone());
         if self.program.definitions.contains_key(&("deny".into(), 3)) {
             probe.collect_demands(&("deny".into(), 3), demand);
@@ -911,8 +937,32 @@ impl<'a> Planner<'a> {
                     .clauses
                     .iter()
                     .any(|c| c.joins.iter().any(|a| a.relation == *id));
-                (recursive || hoisted || specialized)
-                    .then(|| (id.clone(), recursive, if specialized { uses } else { 0 }))
+                let alternatives = def
+                    .clauses
+                    .iter()
+                    .filter(|c| accepts(&c.head, demand))
+                    .count();
+                // A direct scan can share its action discriminator. Expanding
+                // a derived premise changes the number of SQL alternatives.
+                let expanded =
+                    self.program.database.is_some()
+                        && alternatives > 1
+                        && def.clauses.iter().flat_map(|c| &c.joins).any(|atom| {
+                            !self.program.definitions[&atom.relation].clauses.is_empty()
+                        });
+                (recursive || hoisted || specialized || expanded).then(|| {
+                    (
+                        id.clone(),
+                        recursive,
+                        if specialized {
+                            uses
+                        } else if expanded {
+                            alternatives
+                        } else {
+                            0
+                        },
+                    )
+                })
             })
             .collect()
     }
@@ -1145,6 +1195,11 @@ pub(crate) fn lower(
         demand.push(slot);
     }
     let mut propagated = propagated_demand(request, demand.clone());
+    if auth && program.database.is_some() && request.correlated {
+        for i in request.outer.keys() {
+            propagated[*i] = demand[*i].clone();
+        }
+    }
     if id.0 == "allow" && !auth && id.1 == 3 {
         demand[1] = planner.query_arg(1)?;
     }
@@ -1158,7 +1213,7 @@ pub(crate) fn lower(
         }
     }
     if auth
-        && (deny.is_none() || !profile.array_scans)
+        && (program.database.is_some() || deny.is_none() || !profile.array_scans)
         && program.definitions.get(&id).is_none_or(|d| {
             d.mappings.is_empty()
                 && !d.declared
@@ -1170,7 +1225,7 @@ pub(crate) fn lower(
     let variants = specialize::expand(program)?;
     let program = variants.as_ref().unwrap_or(program);
     planner.program = program;
-    let specialized = deduction::slice(program, &id, deny.as_ref(), &propagated)?;
+    let specialized = deduction::slice(program, &id, deny.as_ref(), &propagated, request)?;
     if let Some(program) = &specialized {
         planner.program = program;
     }
@@ -1184,11 +1239,37 @@ pub(crate) fn lower(
     // A mapped denial can depend on a recursive relation even when the
     // requested action has no grant. Preserve that dependency in PostgreSQL.
     if id.0 == "allow"
-        && (!profile.array_scans || deny.is_none())
+        && (program.database.is_some() || !profile.array_scans || deny.is_none())
         && planner.no_producer(&id, &mut BTreeSet::new())
     {
         return Ok((empty(request), group));
     }
+    if auth
+        && program.database.is_some()
+        && request.mode != Mode::Proof
+        && let [
+            Argument::Bound(actor),
+            Argument::Bound(GroundTerm::Constant(Value::String(action))),
+            resource,
+        ] = request.args.as_slice()
+        && !request.shared_action
+        && static_denial(
+            planner.program,
+            actor.type_name(),
+            action,
+            match resource {
+                Argument::Bound(value) => value.type_name(),
+                Argument::Free(ty) | Argument::Outer(ty) => ty,
+            },
+        )
+    {
+        return Ok((empty(request), group));
+    }
+    let deny = deny.filter(|id| {
+        program.database.is_none()
+            || request.mode == Mode::Proof
+            || !planner.no_producer(id, &mut BTreeSet::new())
+    });
     let (mut body, columns) = planner.root(&id, deny.as_ref(), &demand)?;
     if request.mode == Mode::Proof {
         body = planner.proof_rows(body);
@@ -1202,6 +1283,8 @@ pub(crate) fn lower(
     Ok((
         SqlPlan {
             nodes,
+            mapped_sources: planner.mapped_sources,
+            share_tables: program.database.is_some() && request.mode != Mode::Proof,
             ctes: planner.ctes,
             body,
             recursive,

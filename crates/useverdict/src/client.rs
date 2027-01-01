@@ -51,6 +51,7 @@ struct Shape {
     predicate: String,
     args: Vec<(u8, String)>,
     action: Option<String>,
+    literals: Vec<Option<String>>,
     globals: BTreeMap<String, String>,
     context: Vec<(String, Vec<String>)>,
     candidates: Vec<String>,
@@ -86,6 +87,29 @@ impl Shape {
                 })
                 .collect(),
             action,
+            literals: if program.database.is_some()
+                && request.predicate != "authorize"
+                && request.mode != Mode::Proof
+            {
+                request
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        Argument::Bound(GroundTerm::Constant(Value::String(text)))
+                            if !text.is_empty() =>
+                        {
+                            Some(if plan::known_action(program, text) {
+                                text.clone()
+                            } else {
+                                String::new()
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                vec![]
+            },
             globals: request
                 .globals
                 .iter()

@@ -134,27 +134,29 @@ impl Planner<'_> {
                 if recursive.len() > 1 {
                     return Err("nonlinear-recursion".into());
                 }
-                let (mut block, slots, children) = self.lower(clause, &demand)?;
-                if let Some(atom) = recursive.first() {
-                    let source = block
+                for (mut block, slots, children) in self.lower(clause, &demand)? {
+                    if let Some(atom) = recursive.first() {
+                        let source = block
                         .from
                         .iter()
                         .find(|join| matches!(&join.source, Source::Table(table) if table == &name))
                         .ok_or("Missing recursive source")?;
-                    let alias = source.alias.clone();
-                    let tag = members
-                        .iter()
-                        .position(|member| member == &atom.relation)
-                        .unwrap();
-                    block.test(
-                        Expr::col(&alias, "member").eq(Expr::Integer(tag as i64), &self.arena),
-                    );
-                }
-                let row = finish(self.finish(member, &row_layout, block, slots, &demand, children));
-                if recursive.is_empty() {
-                    seeds.push(row);
-                } else {
-                    steps.push(row);
+                        let alias = source.alias.clone();
+                        let tag = members
+                            .iter()
+                            .position(|member| member == &atom.relation)
+                            .unwrap();
+                        block.test(
+                            Expr::col(&alias, "member").eq(Expr::Integer(tag as i64), &self.arena),
+                        );
+                    }
+                    let row =
+                        finish(self.finish(member, &row_layout, block, slots, &demand, children));
+                    if recursive.is_empty() {
+                        seeds.push(row);
+                    } else {
+                        steps.push(row);
+                    }
                 }
             }
         }
@@ -180,7 +182,7 @@ impl Planner<'_> {
             name: name.clone(),
             columns,
             body: self.arena.query(if pg {
-                recursive_body(seeds, &name, false, &self.arena)
+                recursive_body(seeds, &name, &self.arena)
             } else {
                 compound(seeds, false, &self.arena)
             }),

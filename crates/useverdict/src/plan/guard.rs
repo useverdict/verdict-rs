@@ -30,26 +30,39 @@ impl Planner<'_> {
                 }
             })
             .collect::<Result<Vec<_>, String>>()?;
+        if self.program.database.is_some()
+            && !def.declared
+            && !def.context
+            && def.mappings.is_empty()
+            && def.clauses.iter().all(|c| !accepts(&c.head, &args))
+        {
+            block.test(Expr::False);
+            return Ok(true);
+        }
         if let Some(test) = membership(def, &args, &self.arena) {
             block.test(test);
             return Ok(true);
         }
-        if self.request.mode != Mode::Check
-            || args.iter().flatten().any(|slot| {
-                let value = match &slot.value {
-                    Expr::Native(inner, _) => &self.arena.scalar(*inner),
-                    other => other,
-                };
-                !matches!(
-                    value,
-                    Expr::Text(_)
-                        | Expr::Integer(_)
-                        | Expr::Boolean(_)
-                        | Expr::Bind(_)
-                        | Expr::TypedBind(..)
-                )
-            })
-        {
+        let local = args.iter().flatten().any(|slot| {
+            let value = match &slot.value {
+                Expr::Native(inner, _) => &self.arena.scalar(*inner),
+                other => other,
+            };
+            !matches!(
+                value,
+                Expr::Text(_)
+                    | Expr::Integer(_)
+                    | Expr::Boolean(_)
+                    | Expr::Bind(_)
+                    | Expr::TypedBind(..)
+            )
+        });
+        if local && self.program.database.is_some() && self.request.predicate == "authorize" {
+            let input = self.relation(&atom.relation, args, Some(atom))?;
+            self.bind_atom(atom, input, block, &mut env.clone())?;
+            return Ok(true);
+        }
+        if local || (self.request.mode != Mode::Check && self.request.predicate != "authorize") {
             return Ok(false);
         }
         if let Some((_, test)) = self
@@ -63,9 +76,22 @@ impl Planner<'_> {
             return Ok(true);
         }
         let mut probe = SelectBlock::default();
-        self.join_atom(atom, &mut probe, &mut env.clone())?;
+        if self.program.database.is_some() {
+            let input = self.relation(&atom.relation, args.clone(), Some(atom))?;
+            self.bind_atom(atom, input, &mut probe, &mut env.clone())?;
+        } else {
+            self.join_atom(atom, &mut probe, &mut env.clone())?;
+        }
         probe.project(Expr::Integer(1), "");
-        let test = self.membership(probe);
+        let test = if self.program.database.is_some() && probe.from.is_empty() {
+            match probe.tests.as_slice() {
+                [] => Expr::True,
+                [test] => test.clone(),
+                _ => Expr::And(self.arena.expressions(probe.tests)),
+            }
+        } else {
+            self.membership(probe)
+        };
         self.guards
             .entry(atom.relation.clone())
             .or_default()

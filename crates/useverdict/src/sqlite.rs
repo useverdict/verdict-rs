@@ -60,13 +60,26 @@ impl Statement {
     }
 }
 
+#[cfg(any(feature = "rusqlite", feature = "sqlx-sqlite"))]
+fn context_json(values: &[Value]) -> String {
+    fn json(v: &Value) -> serde_json::Value {
+        match v {
+            Value::String(s) => serde_json::Value::from(s.clone()),
+            Value::Int64(n) => serde_json::Value::from(*n),
+            Value::Boolean(b) => serde_json::Value::from(*b),
+            Value::Array(items) => serde_json::Value::Array(items.iter().map(json).collect()),
+        }
+    }
+    serde_json::Value::Array(values.iter().map(json).collect()).to_string()
+}
+
 #[cfg(feature = "rusqlite")]
 pub fn parameter(v: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match v {
         Value::String(s) => Sql::Text(s.clone()),
         Value::Int64(n) => Sql::Integer(*n),
-        Value::Array(_) => Sql::Null,
+        Value::Array(values) => Sql::Text(context_json(values)),
         Value::Boolean(b) => Sql::Integer(i64::from(*b)),
     }
 }
@@ -127,7 +140,7 @@ impl Statement {
             query = match value {
                 Value::String(s) => query.bind(s),
                 Value::Int64(n) => query.bind(*n),
-                Value::Array(_) => return Err("Unexpected array".into()),
+                Value::Array(values) => query.bind(context_json(values)),
                 Value::Boolean(b) => query.bind(*b),
             };
         }

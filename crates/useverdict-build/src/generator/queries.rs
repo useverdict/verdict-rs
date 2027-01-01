@@ -38,7 +38,13 @@ impl Generator {
                     let name = format!("arg{}", params.len());
                     params.push(format!("{name}:&{}", rust_type(ty)));
                     expressions.push(value(ty, &name));
-                    args.push(Argument::Bound(dummy(ty)));
+                    // Batch queries have a fixed literal class. Preserve the
+                    // string demand for rule selection, but bind the value at runtime.
+                    args.push(Argument::Bound(if ty == "string" {
+                        v.clone()
+                    } else {
+                        dummy(ty)
+                    }));
                 }
                 useverdict::Term::Variable { name, qualifier } => {
                     let ty = qualifier.as_deref().unwrap_or_default();

@@ -1,7 +1,7 @@
 //! Expand PostgreSQL host templates without executing SQL.
 use std::collections::BTreeMap;
 use useverdict::{
-    AuthorizationClient, Column, GroundTerm, Inputs, Value,
+    AuthorizationClient, Column, Fact, GroundTerm, Inputs, Value,
     plan::{Argument, Mode, Origin},
     source::{arguments, tokenize, validate_inline},
 };
@@ -62,6 +62,19 @@ pub fn expand_without_context(
     sql: &str,
     lint: &BTreeMap<String, String>,
 ) -> Result<String, Error> {
+    expand_with_context(client, sql, lint, &[], &mut Vec::new())
+}
+
+/// Expand a host query with request-local facts. The caller supplies the
+/// existing host parameters. Append context arrays in emitted bind order.
+#[doc(hidden)]
+pub fn expand_with_context(
+    client: &AuthorizationClient,
+    sql: &str,
+    lint: &BTreeMap<String, String>,
+    context: &[Fact],
+    params: &mut Vec<Value>,
+) -> Result<String, Error> {
     let program = client.general().program();
     if program.profile.as_deref() == Some("general")
         || !program.definitions.contains_key(&("allow".into(), 3))
@@ -99,9 +112,11 @@ pub fn expand_without_context(
             message,
         })?;
         let replacement =
-            call(client, &args, guard, scope, sql).map_err(|message| Error::InvalidSql {
-                offset: start,
-                message,
+            call(client, &args, guard, scope, sql, context, params).map_err(|message| {
+                Error::InvalidSql {
+                    offset: start,
+                    message,
+                }
             })?;
         check_lints(
             scope,
@@ -257,11 +272,16 @@ fn call(
     guard: bool,
     host: &[&str],
     source: &str,
+    context: &[Fact],
+    params: &mut Vec<Value>,
 ) -> Result<String, String> {
     let program = client.general().program();
     let action = args[1][0][1..args[1][0].len() - 1].replace("''", "'");
-    let mut inputs = Inputs::default();
-    let mut binds = BTreeMap::new();
+    let mut inputs = Inputs {
+        context: context.to_vec(),
+        ..Inputs::default()
+    };
+    let mut binds = BTreeMap::from([(1, args[1][0].to_string())]);
     let mut globals = BTreeMap::new();
     let mut bypass = None;
     let mut correlated = false;
@@ -312,10 +332,20 @@ fn call(
         binds.insert(index, expression(value));
         arguments.push(Argument::Bound(dummy(ty)));
     }
+    // An uncorrelated host column is a membership test over authorized IDs.
+    // Keep explicit correlations on the point-decision path.
+    let membership = guard && !correlated && outer.contains_key(&2);
+    if membership {
+        arguments[2] = Argument::Free(args[2][0].into());
+    }
     let mut request = inputs.request(
         "authorize",
         arguments,
-        if guard { Mode::Check } else { Mode::Bindings },
+        if guard && !membership {
+            Mode::Check
+        } else {
+            Mode::Bindings
+        },
     );
     request.outer = outer;
     request.correlated = correlated;
@@ -324,7 +354,7 @@ fn call(
         &request,
         useverdict::plan::DialectProfile::POSTGRES,
     )?;
-    if guard {
+    if guard && !membership {
         if let Some((alias, name)) = request.outer.get(&2) {
             for mapping in program.definitions.values().flat_map(|d| &d.mappings) {
                 if mapping.primary_key.len() == 1
@@ -346,6 +376,13 @@ fn call(
         }
     }
     let raw = useverdict::postgres::emit(&plan);
+    let mut contextual = BTreeMap::new();
+    for (index, origin) in plan.origins.iter().enumerate() {
+        if matches!(origin, Origin::Context(..) | Origin::ContextColumn(..)) {
+            params.push(origin.resolve(&request).ok_or("Missing inline context")?);
+            contextual.insert(index, format!("${}", params.len()));
+        }
+    }
     let mut sql = String::new();
     let mut last = 0;
     for token in tokenize(&raw)? {
@@ -358,7 +395,7 @@ fn call(
         let value = match &plan.origins[n - 1] {
             Origin::Argument(i) => binds.get(i),
             Origin::Global(name) => globals.get(name),
-            _ => None,
+            _ => contextual.get(&(n - 1)),
         }
         .ok_or("Missing inline argument")?;
         let pos = offset(&raw, token);
@@ -369,6 +406,17 @@ fn call(
     sql.push_str(&raw[last..]);
     if !guard {
         return Ok(sql);
+    }
+    if membership {
+        let column = expression(&args[2][2..args[2].len() - 1]);
+        let cast = if client.general().uses_uuid(args[2][0]) && !plan.params.is_empty() {
+            "::uuid"
+        } else if matches!(args[2][0], "int" | "boolean") {
+            ""
+        } else {
+            r#" COLLATE "C""#
+        };
+        sql = format!("{column}{cast} IN ({sql})");
     }
     if let Some(bypass) = bypass {
         Ok(format!("(({bypass}) OR ({sql}))"))

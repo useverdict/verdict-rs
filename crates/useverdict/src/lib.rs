@@ -107,6 +107,15 @@ mod compact;
 pub mod internal {
     pub use crate::compact::*;
     pub use crate::{clause, language, plan};
+    /// Check whether authorization has a compatible grant before executing SQL.
+    pub fn static_denial(
+        program: &clause::Program,
+        actor: &str,
+        action: &str,
+        resource: &str,
+    ) -> bool {
+        crate::plan::static_denial(program, actor, action, resource)
+    }
     pub mod emit {
         pub use crate::emit::{bounded as emit_sqlite_bounded, emit, postgres};
     }

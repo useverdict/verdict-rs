@@ -190,6 +190,12 @@ impl Runner<'_> {
         self.sql.push(stmt.sql.clone());
         Ok(rows)
     }
+    fn static_denial(&self, actor: &GroundTerm, action: &str, resource: &str) -> bool {
+        let program = self.client.general().program();
+        program.database.is_some()
+            && useverdict::internal::static_denial(program, actor.type_name(), action, resource)
+    }
+
     fn operation(&mut self, op: &Json) -> Result<Json, String> {
         let kind = text(&op["kind"])?;
         if kind == "query" {
@@ -216,9 +222,13 @@ impl Runner<'_> {
         let actor = term(&op["actor"])?;
         let action = text(&op["action"])?;
         if kind == "authorize" {
+            let resource = term(&op["resource"])?;
+            if self.static_denial(&actor, action, resource.type_name()) {
+                return Ok(json!({"kind":"boolean","value":false}));
+            }
             let stmt = self
                 .client
-                .authorize(actor, action, term(&op["resource"])?, self.inputs)?;
+                .authorize(actor, action, resource, self.inputs)?;
             let rows = self.run(&stmt)?;
             return Ok(
                 json!({"kind":"boolean","value":matches!(rows.first().and_then(|r|r.first()),Some(Value::Int64(1)|Value::Boolean(true)))}),
@@ -240,6 +250,9 @@ impl Runner<'_> {
             );
         }
         if kind == "enumerate" {
+            if self.static_denial(&actor, action, text(&op["resourceType"])?) {
+                return Ok(json!({"kind":"values","values":[]}));
+            }
             let stmt =
                 self.client
                     .enumerate(actor, action, text(&op["resourceType"])?, self.inputs)?;
@@ -375,11 +388,11 @@ impl Runner<'_> {
         let pg = self.client.general().program().database.as_deref() == Some("postgres");
         let bind = if pg { "$" } else { "?" };
         let domain = terms(&op["candidateDomain"])?;
-        if self.inline && !self.inputs.context.is_empty() {
-            return Ok(json!({"kind":"unsupported","reason":"context-relation"}));
-        }
         let mut values = vec![];
         for (ty, group) in groups(&domain) {
+            if self.static_denial(&actor, action, ty) {
+                continue;
+            }
             let mut stmt = if op["kind"] == "sql.enumerate" {
                 if ty != text(&op["resourceType"])? {
                     continue;
@@ -444,10 +457,12 @@ impl Runner<'_> {
                 params.extend(group.iter().map(GroundTerm::value));
                 let template =
                     format!("SELECT c.column1 FROM (VALUES {slots}) AS c(column1) WHERE {marker}");
-                let sql = useverdict_build::sqlgen::expand_without_context(
+                let sql = useverdict_build::sqlgen::expand_with_context(
                     self.client,
                     &template,
                     &BTreeMap::new(),
+                    &self.inputs.context,
+                    &mut params,
                 )?;
                 let mut used = BTreeSet::new();
                 let tokens = useverdict::source::tokenize(&sql)?;
