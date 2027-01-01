@@ -88,6 +88,8 @@ pub mod language;
 pub mod plan;
 #[cfg(feature = "aot")]
 pub mod sqlite;
+#[cfg(any(feature = "compiler", feature = "aot"))]
+mod witness;
 #[cfg(feature = "compiler")]
 pub use client::*;
 #[cfg(feature = "compiler")]

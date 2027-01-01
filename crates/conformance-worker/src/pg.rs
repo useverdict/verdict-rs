@@ -119,7 +119,10 @@ pub(super) async fn execute(
     explain: &mut Vec<Json>,
 ) -> Result<Vec<Vec<Value>>, String> {
     let rows = stmt.execute_pg(&mut *db).await?;
-    let sql = format!("EXPLAIN (FORMAT JSON, COSTS OFF) {}", stmt.sql);
+    let sql = format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF) {}",
+        stmt.sql
+    );
     let row = useverdict::postgres::bind(&sql, &stmt.params)?
         .fetch_one(&mut *db)
         .await

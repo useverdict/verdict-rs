@@ -255,9 +255,9 @@ impl EvaluationCodec {
         }
         Ok(terms)
     }
-    /// Decode a proof tree in dependency order using this evaluation's assignments.
+    /// Decode proof edges in dependency order using this evaluation's assignments.
     pub fn witness(&self, rows: &[Vec<Value>]) -> Result<Option<Vec<crate::Fact>>, String> {
-        crate::sqlite::decode_witness(rows, &|tag, value| {
+        crate::sqlite::decode_witness(rows, false, &|tag, value| {
             self.decode(tag.as_i64().ok_or("Invalid proof type")?, value)
         })
     }

@@ -176,6 +176,12 @@ async fn execute_tokio(
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
+                    if i == 0 && r.len() == 2 && c.name() == "vertex" {
+                        return r
+                            .try_get::<_, Option<String>>(i)
+                            .map(|v| Value::String(v.unwrap_or_default()))
+                            .map_err(|e| e.to_string());
+                    }
                     match *c.type_() {
                         Type::BOOL => r.try_get(i).map(Value::Boolean),
                         Type::INT8 => r.try_get(i).map(Value::Int64),

@@ -262,3 +262,185 @@ fn mutual_recursion_with_nullary_member() {
     let pg = plan::build(&program, &req, plan::DialectProfile::POSTGRES).unwrap();
     assert!(emit::postgres(&pg).contains("LATERAL"));
 }
+
+#[cfg(feature = "rusqlite")]
+#[test]
+fn recursive_witness_is_shortest_and_independent_of_row_order() {
+    let client = useverdict::GeneralClient::new(
+        "edge(1,3); edge(1,2); edge(2,4); edge(3,4); edge(4,1);
+         reach(x,y) if edge(x,y); reach(x,z) if reach(x,y) and edge(y,z);",
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let query = |end| {
+        client
+            .prepare(
+                &Inputs::default().request(
+                    "reach",
+                    [1, end]
+                        .map(|n| Argument::Bound(GroundTerm::Constant(Value::Int64(n))))
+                        .to_vec(),
+                    Mode::Proof,
+                ),
+            )
+            .unwrap()
+    };
+    let stmt = query(4);
+    let mut rows = stmt.execute(&db).unwrap();
+    assert!(rows.len() > 1);
+    let facts = stmt.witness(&rows).unwrap().unwrap();
+    rows.reverse();
+    assert_eq!(stmt.witness(&rows).unwrap().unwrap(), facts);
+    assert_eq!(facts.len(), 4);
+    assert_eq!(facts[0].terms[1], GroundTerm::Constant(Value::Int64(2)));
+    assert!(query(5).execute(&db).unwrap().is_empty());
+}
+
+#[test]
+fn recursive_variants_keep_native_columns() {
+    let program = language::compile(
+        r#"
+        @database("sqlite");
+        @table("users", id: "text") declare user(User);
+        @table("documents", id: "text") declare document(Doc);
+        reachable(x) if user(x);
+        reachable(x) if document(x);
+        reachable(x) if reachable(x);
+        result(x) if reachable(x);
+    "#,
+    )
+    .unwrap();
+    let request = Inputs::default().request(
+        "result",
+        vec![Argument::Free("User".into())],
+        Mode::Bindings,
+    );
+    let plan = plan::build(&program, &request, plan::DialectProfile::SQLITE).unwrap();
+    let sql = emit::emit(&plan);
+    assert!(sql.contains("users"), "{sql}");
+    assert!(!sql.contains("documents") && !sql.contains("k0"), "{sql}");
+    let request = Inputs::default().request(
+        "result",
+        vec![Argument::Free(String::new())],
+        Mode::Bindings,
+    );
+    let plan = plan::build(&program, &request, plan::DialectProfile::SQLITE).unwrap();
+    let sql = emit::emit(&plan);
+    assert!(sql.contains("users") && sql.contains("documents"), "{sql}");
+    assert!(!sql.contains(r#"("k0", "t0") AS"#), "{sql}");
+}
+
+#[test]
+fn mapped_scalar_ranges() {
+    for storage in ["bigint", "timestamptz:s", "timestamptz:ms"] {
+        let program = language::compile(&format!(
+            r#"@database("postgres"); @table("events", stamp: "{storage}") declare event(int);
+            result(x) if event(x) and x != 10;"#
+        ))
+        .unwrap();
+        let request =
+            Inputs::default().request("result", vec![Argument::Free("int".into())], Mode::Bindings);
+        let sql = emit::postgres(
+            &plan::build(&program, &request, plan::DialectProfile::POSTGRES).unwrap(),
+        );
+        assert!(
+            sql.contains(r#""stamp" < "#) && sql.contains(r#""stamp" > "#),
+            "{sql}"
+        );
+        assert_eq!(sql.contains("to_timestamp("), storage != "bigint");
+        #[cfg(feature = "sqlx-postgres")]
+        if storage == "timestamptz:ms"
+            && let Ok(url) = std::env::var("VERDICT_PG_TEST_URL")
+        {
+            use sqlx::Connection;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut db = sqlx::PgConnection::connect(&url).await.unwrap();
+                    sqlx::raw_sql(
+                        "CREATE TEMP TABLE events(stamp timestamptz);
+                    INSERT INTO events VALUES (to_timestamp(0.009999)), (to_timestamp(0.010)),
+                    (to_timestamp(0.010999)), (to_timestamp(0.011)), (NULL)",
+                    )
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+                    let mut rows = sqlx::query_scalar::<_, i64>(&sql)
+                        .fetch_all(&mut db)
+                        .await
+                        .unwrap();
+                    rows.sort();
+                    assert_eq!(rows, [9, 11]);
+                });
+        }
+    }
+}
+
+#[cfg(feature = "rusqlite")]
+#[test]
+fn outer_walk_contracts_pure_closure() {
+    let program = language::compile(
+        r#"
+        @database("sqlite");
+        @table("public.verdict_walk_0", child: "text", parent: "text") declare edge(Node, Node);
+        link(a,b) if edge(a,b);
+        link(a,c) if edge(a,b) and link(b,c);
+        grant(Node:a);
+        grant(x) if link(x,y) and grant(y);
+    "#,
+    )
+    .unwrap();
+    let request =
+        Inputs::default().request("grant", vec![Argument::Free("Node".into())], Mode::Bindings);
+    for profile in [plan::DialectProfile::SQLITE, plan::DialectProfile::POSTGRES] {
+        let plan = plan::build(&program, &request, profile).unwrap();
+        let sql = if profile == plan::DialectProfile::POSTGRES {
+            emit::postgres(&plan)
+        } else {
+            emit::emit(&plan)
+        };
+        assert_eq!(sql.matches(r#""("t0") AS ("#).count(), 1, "{sql}");
+        assert!(!sql.contains(r#""("t0", "t1") AS ("#), "{sql}");
+        assert!(!sql.contains(r#""verdict_walk_0"("#), "{sql}");
+        if profile == plan::DialectProfile::SQLITE {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE [public.verdict_walk_0](child,parent); INSERT INTO [public.verdict_walk_0] VALUES ('b','a'),('c','b'),('a','c'),('d','e')").unwrap();
+            let stmt = useverdict::sqlite::Statement {
+                sql,
+                params: plan.params,
+                columns: plan.columns,
+            };
+            let rows = stmt.execute(&db).unwrap();
+            assert_eq!(rows.len(), 3);
+            for id in ["a", "b", "c"] {
+                assert!(rows.contains(&vec![Value::String(id.into())]));
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_mapped_inputs_are_inlineable() {
+    let program = language::compile(
+        r#"
+        @table("verdict_rel_0", id: "text") declare doc(Doc);
+        result(a) if doc(a) and doc(b) and doc(c);
+    "#,
+    )
+    .unwrap();
+    let request =
+        Inputs::default().request("result", vec![Argument::Free("Doc".into())], Mode::Bindings);
+    for profile in [plan::DialectProfile::SQLITE, plan::DialectProfile::POSTGRES] {
+        let plan = plan::build(&program, &request, profile).unwrap();
+        let sql = if profile == plan::DialectProfile::POSTGRES {
+            emit::postgres(&plan)
+        } else {
+            emit::emit(&plan)
+        };
+        assert!(sql.starts_with("WITH \"verdict_rel_"), "{sql}");
+        assert!(sql.contains(" AS NOT MATERIALIZED ("), "{sql}");
+        assert!(sql.contains(r#"FROM "verdict_rel_0" AS "#), "{sql}");
+    }
+}

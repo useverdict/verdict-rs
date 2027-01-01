@@ -145,7 +145,7 @@ pub fn bind<'a>(
 #[cfg(feature = "sqlx-postgres")]
 impl Statement {
     pub async fn execute_pg(&self, db: &mut sqlx::PgConnection) -> Result<Vec<Vec<Value>>, String> {
-        use sqlx::{Row, TypeInfo, ValueRef};
+        use sqlx::{Column, Row, TypeInfo, ValueRef};
         let rows = bind(&self.sql, &self.params)?
             .fetch_all(db)
             .await
@@ -155,6 +155,13 @@ impl Statement {
                 (0..row.len())
                     .map(|i| {
                         let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
+                        if raw.is_null()
+                            && i == 0
+                            && row.len() == 2
+                            && row.column(i).name() == "vertex"
+                        {
+                            return Ok(Value::String(String::new()));
+                        }
                         match raw.type_info().name() {
                             "BOOL" => row.try_get(i).map(Value::Boolean),
                             "INT8" => row.try_get(i).map(Value::Int64),
