@@ -669,15 +669,19 @@ export async function readArtifact(api, runId) {
     const report = parseConformanceReport(raw);
     const pg = ["rust-pg", "rust-pg-inline"];
     const aot = ["rust-pg-aot-specialized", "rust-pg-aot-shared"];
+    // Historical smoke artifacts use one seed. Require a single campaign
+    // size across all seeded suites, including the mandatory negative cases.
+    const seeds = report.suites.find(suite => suite.id === "level1")?.requested;
+    if (seeds !== 1 && seeds !== 25) return null;
     const expected = {
-      level1: [1, "rust-level1"],
-      "level2-pg": [1, ...pg],
-      "level2-pg-aot": [1, ...aot],
-      "level2-sqlite": [1, "rust-sqlite"],
+      level1: [seeds, "rust-level1"],
+      "level2-pg": [seeds, ...pg],
+      "level2-pg-aot": [seeds, ...aot],
+      "level2-sqlite": [seeds, "rust-sqlite"],
       "scenarios-pg": [19, ...pg],
       "scenarios-pg-aot": [19, ...aot],
       "scenarios-sqlite": [19, "rust-sqlite"],
-      negative: [4, "rust-negative"],
+      negative: [seeds === 1 ? 4 : 26, "rust-negative"],
       fanout: [1, "rust-pg"],
       "prove-fanout-pg": [1, "rust-pg"],
       "prove-fanout-sqlite": [1, "rust-sqlite"],

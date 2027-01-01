@@ -9,7 +9,7 @@ const { VERDICT_CONFORMANCE_BIN: cli, CONFORMANCE_WORKER_BIN: worker,
   CONFORMANCE_OUT_DIR: outDir, CONFORMANCE_REPORT_DIR: reportDir } = process.env;
 const mode = process.argv[2] ?? 'smoke';
 assert.ok(['smoke', 'full'].includes(mode));
-const count = mode === 'smoke' ? 1 : 25;
+const count = mode === 'smoke' ? 25 : 250;
 const manifestPath = 'conformance-targets.json';
 const baselinePath = 'conformance-baseline.json';
 const {targets} = JSON.parse(readFileSync(manifestPath));
@@ -62,7 +62,7 @@ function invoke(args) {
   const command = cli.endsWith('.js') ? [process.execPath, cli] : [cli];
   if (!args[0].endsWith('fanout')) args.push('--out-dir', outDir);
   const result = spawnSync(command[0], [...command.slice(1), ...args, '--json'], {
-    encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 300000,
+    encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: mode === "full" ? 1800000 : 300000,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) console.error(result.stderr);
@@ -112,7 +112,7 @@ function runGated(suite, active) {
   const dialect = active[0].dialect;
   const minimum = isScenarioSuite ? scenarios(dialect).length : count;
   if (!isScenarioSuite) args.push('--seeds', String(count));
-  if (suite !== 'level1') args.push('--dialect', dialect);
+  if (suite !== 'level1') args.push('--dialect', dialect, '--sql-oracle', 'blood');
   for (const {target, capability} of active) {
     if (capability.startsWith('aot-')) continue;
     args.push('--worker', workerArg(target, capability === 'inline-sql' ? '--stdio --inline-sql' : '--stdio'));
