@@ -85,6 +85,15 @@ fn provision(db: &Connection, bundle: &Json) -> Result<(), String> {
 
 pub fn evaluate(bundle: &Json, mode: &str) -> Result<Vec<Json>, String> {
     let policy = text(&bundle["renderedPolicyVd"])?;
+    // Deductive bundles supply facts through the split store, even when
+    // the renderer includes a dialect annotation.
+    let policy = if bundle["level"] == "deductive" {
+        policy
+            .strip_prefix("@database(\"sqlite\")")
+            .unwrap_or(policy)
+    } else {
+        policy
+    };
     let client = AuthorizationClient::new(policy)?;
     let mut db = if bundle["level"] == "deductive"
         || bundle["capabilities"]
@@ -196,21 +205,10 @@ impl Runner<'_> {
         if kind == "prove" {
             let stmt = self.client.general().prove(&fact(op)?, self.inputs)?;
             let rows = self.run(&stmt)?;
-            let mut steps = stmt.witness(&rows)?.unwrap_or_default();
-            // The wire certificate accepts only positive atom derivations.
-            // A true goal requiring a guard has no positive certificate.
-            if !steps.is_empty() {
-                let positive = self
-                    .client
-                    .general()
-                    .positive_proof(&fact(op)?, self.inputs)?;
-                if positive.sql != stmt.sql {
-                    let positive_rows = self.run(&positive)?;
-                    steps = positive.witness(&positive_rows)?.unwrap_or_default();
-                }
-            }
+            let steps = stmt.positive_witness(&rows)?.unwrap_or_default();
+            let value = !rows.is_empty();
             let steps=steps.iter().map(|fact|json!({"predicate":fact.name,"terms":fact.terms.iter().map(wire).collect::<Vec<_>>()})).collect::<Vec<_>>();
-            return Ok(json!({"kind":"proof","value":!rows.is_empty(),"steps":steps}));
+            return Ok(json!({"kind":"proof","value":value,"steps":steps}));
         }
         if op.get("pairs").is_some() {
             return self.pairs(op);

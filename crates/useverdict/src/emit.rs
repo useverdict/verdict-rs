@@ -1,29 +1,23 @@
 //! Shared block rendering with dialect-specific scalar and scan syntax.
 use crate::plan::*;
+use std::{collections::BTreeMap, fmt::Write};
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 pub fn emit(plan: &SqlPlan) -> String {
-    Renderer {
-        pg: false,
-        limit: usize::MAX,
-    }
-    .plan(plan)
+    Renderer::new(plan, false).plan(plan)
 }
 pub fn postgres(plan: &SqlPlan) -> String {
-    Renderer {
-        pg: true,
-        limit: usize::MAX,
-    }
-    .plan(plan)
+    Renderer::new(plan, true).plan(plan)
 }
 pub fn bounded(plan: &SqlPlan, limit: usize) -> Result<String, String> {
     if limit < 2 {
         return Err(String::from("compound-limit"));
     }
-    let renderer = Renderer { pg: false, limit };
+    let mut renderer = Renderer::new(plan, false);
+    renderer.limit = limit;
     for cte in &plan.ctes {
-        if let Query::Union { arms, .. } = &cte.body {
+        if let Query::Union { arms, .. } = renderer.relation(cte.body) {
             if arms.len() > limit
                 && renderer
                     .recursive_start(arms, &cte.name)
@@ -35,265 +29,442 @@ pub fn bounded(plan: &SqlPlan, limit: usize) -> Result<String, String> {
     }
     Ok(renderer.plan(plan))
 }
-struct Renderer {
+/// Collect only the origins referenced by the rendered statement. Public
+/// structured plans already carry numbered binds, including fragment offsets.
+pub(crate) fn template(plan: &SqlPlan, profile: DialectProfile) -> (String, Vec<Origin>) {
+    let mut renderer = Renderer::new(plan, profile.array_scans);
+    renderer.binds = Some(BindOrder::default());
+    let sql = renderer.plan(plan);
+    let order = renderer.binds.unwrap().order;
+    let origins = order
+        .into_iter()
+        .map(|index| plan.origins[index - 1].clone())
+        .collect();
+    (sql, origins)
+}
+
+#[derive(Default)]
+struct BindOrder {
+    positions: BTreeMap<usize, usize>,
+    order: Vec<usize>,
+}
+
+struct Renderer<'a> {
+    nodes: &'a [Tree],
     limit: usize,
     pg: bool,
+    binds: Option<BindOrder>,
+    out: String,
 }
-impl Renderer {
-    fn plan(&self, plan: &SqlPlan) -> String {
-        let mut sql = String::new();
+impl<'a> Renderer<'a> {
+    fn new(plan: &'a SqlPlan, pg: bool) -> Self {
+        Self {
+            nodes: &plan.nodes,
+            pg,
+            limit: usize::MAX,
+            binds: None,
+            out: String::new(),
+        }
+    }
+
+    fn bind(&mut self, index: usize) -> usize {
+        let Some(binds) = &mut self.binds else {
+            return index;
+        };
+        if let Some(position) = binds.positions.get(&index) {
+            return *position;
+        }
+        binds.order.push(index);
+        let position = binds.order.len();
+        binds.positions.insert(index, position);
+        position
+    }
+
+    /// Render the arena in output order, assigning each surviving bind
+    /// its first-use position while appending to a single statement buffer.
+    fn plan(&mut self, plan: &SqlPlan) -> String {
         if !plan.ctes.is_empty() {
-            sql.push_str(if plan.recursive {
+            self.out.push_str(if plan.recursive {
                 "WITH RECURSIVE "
             } else {
                 "WITH "
             });
             for (i, cte) in plan.ctes.iter().enumerate() {
                 if i > 0 {
-                    sql.push_str(", ");
+                    self.out.push_str(", ");
                 }
-                sql.push_str(&quote(&cte.name));
+                self.out.push_str(&quote(&cte.name));
                 if !cte.columns.is_empty() {
-                    sql.push_str(&format!(
-                        "({})",
-                        cte.columns
-                            .iter()
-                            .map(|s| quote(s))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                    self.out.push('(');
+                    for (j, name) in cte.columns.iter().enumerate() {
+                        if j > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(&quote(name));
+                    }
+                    self.out.push(')');
                 }
-                sql.push_str(&format!(" AS ({})", self.cte_body(cte)));
+                self.out.push_str(" AS");
+                if cte.name.starts_with("verdict_proof_goals_") {
+                    self.out.push_str(" MATERIALIZED");
+                } else if !cte.name.starts_with("verdict_walk_") {
+                    self.out.push_str(" NOT MATERIALIZED");
+                }
+                self.out.push_str(" (");
+                self.cte_body(cte);
+                self.out.push(')');
             }
-            sql.push(' ');
+            self.out.push(' ');
         }
-        sql.push_str(&self.query(&plan.body));
-        sql
+        self.query(plan.body);
+        std::mem::take(&mut self.out)
     }
-    fn recursive_start(&self, arms: &[Query], name: &str) -> Option<usize> {
-        arms.iter().position(|arm| matches!(arm,Query::Select(block) if block.from.iter().any(|join|matches!(&join.source,Source::Table(table) if table==name))))
+    fn recursive_start(&self, arms: &[Node], name: &str) -> Option<usize> {
+        arms.iter().position(
+            |arm| matches!(self.relation(*arm), Query::Select(block) if block.scan_position(name).is_some()),
+        )
     }
     /// SQLite requires each recursive reference at the top level of its arm.
-    fn cte_body(&self, cte: &CTE) -> String {
-        if let Query::Union { arms, all } = &cte.body {
+    fn cte_body(&mut self, cte: &CTE) {
+        if let Query::Union { arms, all } = self.relation(cte.body) {
             if arms.len() > self.limit {
                 if let Some(start) = self.recursive_start(arms, &cte.name) {
-                    let seeds = self.compound(&arms[..start], *all);
-                    let steps = self.compound(&arms[start..], *all);
-                    let separator = if *all { " UNION ALL " } else { " UNION " };
-                    return format!("SELECT * FROM ({seeds}){separator}{steps}");
+                    self.out.push_str("SELECT * FROM (");
+                    self.compound(&arms[..start], *all);
+                    self.out.push(')');
+                    self.out.push_str(separator(*all));
+                    self.compound(&arms[start..], *all);
+                    return;
                 }
             }
         }
-        self.query(&cte.body)
+        self.query(cte.body);
     }
-    fn compound(&self, arms: &[Query], all: bool) -> String {
-        let separator = if all { " UNION ALL " } else { " UNION " };
-        if arms.len() <= self.limit {
-            return arms
-                .iter()
-                .map(|q| self.query(q))
-                .collect::<Vec<_>>()
-                .join(separator);
-        }
+    fn compound(&mut self, arms: &[Node], all: bool) {
         let size = arms.len().div_ceil(self.limit);
-        arms.chunks(size)
-            .map(|chunk| format!("SELECT * FROM ({})", self.compound(chunk, all)))
-            .collect::<Vec<_>>()
-            .join(separator)
+        if size <= 1 {
+            for (i, arm) in arms.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(separator(all));
+                }
+                self.query(*arm);
+            }
+            return;
+        }
+        for (i, chunk) in arms.chunks(size).enumerate() {
+            if i > 0 {
+                self.out.push_str(separator(all));
+            }
+            self.out.push_str("SELECT * FROM (");
+            self.compound(chunk, all);
+            self.out.push(')');
+        }
     }
-    fn query(&self, q: &Query) -> String {
-        match q {
+    fn relation(&self, id: Node) -> &'a Query<Node> {
+        let Tree::Query(query) = &self.nodes[id.0 as usize] else {
+            unreachable!()
+        };
+        query
+    }
+
+    fn scalar(&self, id: Node) -> &'a Expr {
+        let Tree::Expr(expr) = &self.nodes[id.0 as usize] else {
+            unreachable!()
+        };
+        expr
+    }
+
+    fn query(&mut self, id: Node) {
+        match self.relation(id) {
             Query::Union { all, arms } => self.compound(arms, *all),
-            Query::Values(rows) => format!(
-                "VALUES {}",
-                rows.iter()
-                    .map(|row| format!("({})", self.list(row, ", ")))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            Query::Values(rows) => {
+                self.out.push_str("VALUES ");
+                for (i, row) in rows.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push('(');
+                    self.list(row, ", ");
+                    self.out.push(')');
+                }
+            }
             Query::Select(block) => {
-                let mut sql = String::from(if block.distinct {
+                self.out.push_str(if block.distinct {
                     "SELECT DISTINCT "
                 } else {
                     "SELECT "
                 });
-                sql.push_str(
-                    &block
-                        .projection
-                        .iter()
-                        .map(|(e, name)| {
-                            if name.is_empty() {
-                                self.expr(e)
-                            } else {
-                                format!("{} AS {}", self.expr(e), quote(name))
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
+                for (i, (value, name)) in block.projection.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.expr(*value);
+                    if !name.is_empty() {
+                        self.out.push_str(" AS ");
+                        self.out.push_str(&quote(name));
+                    }
+                }
                 for (i, join) in block.from.iter().enumerate() {
-                    sql.push_str(if i == 0 {
+                    self.out.push_str(if i == 0 {
                         " FROM "
                     } else if self.pg && join.on.is_empty() {
                         " CROSS JOIN "
                     } else {
                         " JOIN "
                     });
-                    sql.push_str(&match &join.source {
-                        Source::Table(name) if self.pg => crate::postgres::relation(name),
-                        Source::Table(name) => quote(name),
-                        Source::Derived(q) => format!("({})", self.query(q)),
-                        Source::Lateral(q) => format!("LATERAL ({} OFFSET 0)", self.query(q)),
-                        Source::Unnest(items) => format!("unnest({})", self.list(items, ", ")),
-                        Source::JsonEach(e) => format!("json_each({})", self.expr(e)),
-                    });
+                    self.source(&join.source);
                     if !join.alias.is_empty() {
-                        sql.push_str(&format!(" AS {}", quote(&join.alias)));
+                        self.out.push_str(" AS ");
+                        self.out.push_str(&quote(&join.alias));
                     }
                     if let Source::Unnest(items) = &join.source {
-                        sql.push_str(&format!(
-                            "({})",
-                            (0..items.len())
-                                .map(|i| format!("c{i}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
+                        self.out.push('(');
+                        for i in 0..items.len() {
+                            if i > 0 {
+                                self.out.push_str(", ");
+                            }
+                            write!(self.out, "c{i}").unwrap();
+                        }
+                        self.out.push(')');
                     }
                     if !join.on.is_empty() {
-                        sql.push_str(&format!(" ON {}", self.list(&join.on, " AND ")));
+                        self.out.push_str(" ON ");
+                        self.list(&join.on, " AND ");
                     }
                 }
                 if !block.tests.is_empty() {
-                    sql.push_str(&format!(" WHERE {}", self.list(&block.tests, " AND ")));
+                    self.out.push_str(" WHERE ");
+                    self.list(&block.tests, " AND ");
                 }
                 if let Some(n) = block.limit {
-                    sql.push_str(&format!(" LIMIT {n}"));
+                    write!(self.out, " LIMIT {n}").unwrap();
                 }
-                sql
             }
         }
     }
-    fn list(&self, items: &[Expr], sep: &str) -> String {
-        items
-            .iter()
-            .map(|item| self.expr(item))
-            .collect::<Vec<_>>()
-            .join(sep)
-    }
-    fn expr(&self, e: &Expr) -> String {
-        match e {
-            Expr::Negate(e) => format!("-{}", self.expr(e)),
-            Expr::Tag(ty) => self.expr(&Expr::Text(ty.clone())),
-            Expr::Column(a, n) if a.is_empty() => quote(n),
-            Expr::Column(a, n) if n == "*" => format!("{}.*", quote(a)),
-            Expr::Column(a, n) => format!("{}.{}", quote(a), quote(n)),
-            Expr::Boolean(v) => {
-                if self.pg {
-                    v.to_string()
-                } else {
-                    i64::from(*v).to_string()
+
+    fn source(&mut self, source: &Source<Node>) {
+        match source {
+            Source::Table(name) if self.pg => self.out.push_str(&crate::postgres::relation(name)),
+            Source::Table(name) => self.out.push_str(&quote(name)),
+            Source::Derived(query) | Source::Lateral(query) => {
+                let lateral = matches!(source, Source::Lateral(_));
+                if lateral {
+                    self.out.push_str("LATERAL ");
                 }
+                self.out.push('(');
+                self.query(*query);
+                if lateral && matches!(self.relation(*query), Query::Select(_)) {
+                    self.out.push_str(" OFFSET 0");
+                }
+                self.out.push(')');
             }
+            Source::Unnest(items) => self.tuple("unnest", items, ", "),
+            Source::JsonEach(value) => self.wrap("json_each(", *value, ")"),
+        }
+    }
+
+    fn list(&mut self, items: &[Node], sep: &str) {
+        for (i, id) in items.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(sep);
+            }
+            self.expr(*id);
+        }
+    }
+
+    fn tuple(&mut self, name: &str, items: &[Node], sep: &str) {
+        self.out.push_str(name);
+        self.out.push('(');
+        self.list(items, sep);
+        self.out.push(')');
+    }
+
+    fn wrap(&mut self, prefix: &str, id: Node, suffix: &str) {
+        self.out.push_str(prefix);
+        self.expr(id);
+        self.out.push_str(suffix);
+    }
+
+    fn expr(&mut self, id: Node) {
+        match self.scalar(id) {
+            Expr::Negate(e) => self.wrap("-", *e, ""),
+            Expr::Tag(s) | Expr::Text(s) => self.text(s),
+            Expr::Column(a, n) if a.is_empty() => self.out.push_str(&quote(n)),
+            Expr::Column(a, n) if n == "*" => write!(self.out, "{}.*", quote(a)).unwrap(),
+            Expr::Column(a, n) | Expr::NativeColumn(a, n) => {
+                write!(self.out, "{}.{}", quote(a), quote(n)).unwrap()
+            }
+            Expr::Boolean(v) if self.pg => write!(self.out, "{v}").unwrap(),
+            Expr::Boolean(v) => write!(self.out, "{}", i64::from(*v)).unwrap(),
             Expr::TypedBind(i, ty, array) => {
-                format!("${i}::{ty}{}", if *array { "[]" } else { "" })
+                let index = self.bind(*i);
+                write!(self.out, "${index}::{ty}").unwrap();
+                if *array {
+                    self.out.push_str("[]");
+                }
             }
             Expr::Native(e, ty)
-                if ty == "uuid" && matches!(e.as_ref(), Expr::Text(_) | Expr::TypedBind(..)) =>
+                if ty == "uuid"
+                    && matches!(self.scalar(*e), Expr::Text(_) | Expr::TypedBind(..)) =>
             {
-                let sql = self.expr(e);
-                format!(
-                    r#"CASE WHEN {sql} COLLATE "C" ~ '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$' THEN ({sql})::uuid END"#
-                )
+                self.wrap(
+                    "CASE WHEN ",
+                    *e,
+                    r#" COLLATE "C" ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN ("#,
+                );
+                self.wrap("", *e, ")::uuid END");
             }
-            Expr::Native(e, ty) => format!("({})::{ty}", self.expr(e)),
-            Expr::Epoch(e, ms) => format!(
-                "FLOOR(EXTRACT(EPOCH FROM {}){})::bigint",
-                self.expr(e),
-                if *ms { " * 1000" } else { "" }
-            ),
-            Expr::Bind(i) => format!("?{i}"),
-            Expr::Text(s) if self.pg => {
-                format!("E'{}'::text", s.replace('\\', "\\\\").replace('\'', "''"))
+            Expr::Native(e, ty)
+                if ty == "uuid" && matches!(self.scalar(*e), Expr::NativeColumn(..)) =>
+            {
+                self.expr(*e)
             }
-            Expr::Text(s) => format!("'{}'", s.replace('\'', "''")),
-            Expr::Integer(n) if self.pg => format!("({n})::bigint"),
-            Expr::Integer(n) => n.to_string(),
-            Expr::Null => "NULL".into(),
-            Expr::True => "TRUE".into(),
-            Expr::False => "FALSE".into(),
-            Expr::Star => "*".into(),
-            Expr::Compare(l, op, r) => format!(
-                "{} {} {}",
-                self.expr(l),
-                match op {
-                    Comparison::Eq => "=",
-                    Comparison::Ne => "<>",
-                    Comparison::Gt => ">",
-                    Comparison::Ge => ">=",
-                    Comparison::Lt => "<",
-                    Comparison::Le => "<=",
-                },
-                self.expr(r)
-            ),
-            Expr::And(items) => format!("({})", self.list(items, " AND ")),
-            Expr::Or(items) => format!("({})", self.list(items, " OR ")),
-            Expr::Not(item) => format!("NOT ({})", self.expr(item)),
-            Expr::IsNull(item) => format!("{} IS NULL", self.expr(item)),
-            Expr::In(item, values) => {
-                format!("{} IN ({})", self.expr(item), self.list(values, ", "))
+            Expr::Native(e, ty) => {
+                self.wrap("(", *e, ")::");
+                self.out.push_str(ty);
             }
-            Expr::Exists(q) => format!("EXISTS ({})", self.query(q)),
-            Expr::Collate(item) if self.pg && matches!(item.as_ref(), Expr::Native(..)) => {
-                self.expr(item)
-            }
-            Expr::Collate(item) if self.pg => format!(
-                r#"{} COLLATE "C""#,
-                self.expr(item).trim_end_matches(r#" COLLATE "C""#)
-            ),
-            Expr::Collate(item) => format!("{} COLLATE BINARY", self.expr(item)),
-            Expr::Cast(item, storage) => format!(
-                "CAST({} AS {})",
-                self.expr(item),
-                match storage {
-                    Storage::Text => "TEXT",
-                    Storage::Integer => "INTEGER",
-                    Storage::Real => "REAL",
+            Expr::Epoch(e, ms) => {
+                self.wrap("FLOOR(EXTRACT(EPOCH FROM ", *e, ")");
+                if *ms {
+                    self.out.push_str(" * 1000");
                 }
-            ),
-            Expr::JsonArray(items) | Expr::JsonConcat(items) if self.pg => {
-                format!("jsonb_build_array({})", self.list(items, ", "))
+                self.out.push_str(")::bigint");
             }
-            Expr::ProofContains(path, key) if self.pg => format!(
-                "{} @> jsonb_build_array(({})::text)",
-                self.expr(path),
-                self.expr(key)
+            Expr::Bind(i) => {
+                let index = self.bind(*i);
+                write!(self.out, "?{index}").unwrap();
+            }
+            Expr::Integer(n) if self.pg => write!(self.out, "({n})::bigint").unwrap(),
+            Expr::Integer(n) => write!(self.out, "{n}").unwrap(),
+            Expr::Null => self.out.push_str("NULL"),
+            Expr::True => self.out.push_str("TRUE"),
+            Expr::False => self.out.push_str("FALSE"),
+            Expr::Star => self.out.push('*'),
+            Expr::Compare(l, op @ (Comparison::Lt | Comparison::Gt), r)
+                if self.pg
+                    && matches!(self.scalar(*l), Expr::Epoch(..))
+                    && matches!(
+                        self.scalar(*r),
+                        Expr::Integer(_) | Expr::TypedBind(_, _, false)
+                    ) =>
+            {
+                let Expr::Epoch(column, ms) = self.scalar(*l) else {
+                    unreachable!()
+                };
+                self.epoch_range(*column, *op, *r, *ms);
+            }
+            Expr::Compare(l, op, r) => {
+                self.expr(*l);
+                self.out.push_str(match op {
+                    Comparison::Eq => " = ",
+                    Comparison::Ne => " <> ",
+                    Comparison::Gt => " > ",
+                    Comparison::Ge => " >= ",
+                    Comparison::Lt => " < ",
+                    Comparison::Le => " <= ",
+                });
+                self.expr(*r);
+            }
+            Expr::And(items) => self.tuple("", items, " AND "),
+            Expr::Or(items) => self.tuple("", items, " OR "),
+            Expr::Not(item) => self.wrap("NOT (", *item, ")"),
+            Expr::IsNull(item) => self.wrap("", *item, " IS NULL"),
+            Expr::In(item, values) => {
+                self.expr(*item);
+                self.tuple(" IN ", values, ", ");
+            }
+            Expr::Exists(q) => {
+                self.out.push_str("EXISTS (");
+                self.query(*q);
+                self.out.push(')');
+            }
+            Expr::Collate(item)
+                if self.pg && matches!(self.scalar(*item), Expr::Native(..) | Expr::Collate(_)) =>
+            {
+                self.expr(*item)
+            }
+            Expr::Collate(item) => self.wrap(
+                "",
+                *item,
+                if self.pg {
+                    r#" COLLATE "C""#
+                } else {
+                    " COLLATE BINARY"
+                },
             ),
-            Expr::ProofAppend(path, key) if self.pg => format!(
-                "{} || jsonb_build_array(({})::text)",
-                self.expr(path),
-                self.expr(key)
+            Expr::Cast(item, storage) => {
+                self.wrap("CAST(", *item, " AS ");
+                self.out.push_str(match storage {
+                    Storage::Text => "TEXT)",
+                    Storage::Integer => "INTEGER)",
+                    Storage::Real => "REAL)",
+                });
+            }
+            Expr::JsonArray(items) => self.tuple(
+                if self.pg {
+                    "jsonb_build_array"
+                } else {
+                    "json_array"
+                },
+                items,
+                ", ",
             ),
-            Expr::JsonArray(items) => format!("json_array({})", self.list(items, ", ")),
-            Expr::JsonExtract(item, i) => format!("json_extract({}, '$[{i}]')", self.expr(item)),
-            Expr::JsonConcat(items) => format!(
-                "json_array({})",
-                items
-                    .iter()
-                    .map(|e| format!("json({})", self.expr(e)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Expr::ProofContains(path, key) => format!(
-                "EXISTS (SELECT 1 FROM json_each({}) WHERE value = {})",
-                self.expr(path),
-                self.expr(key)
-            ),
-            Expr::ProofAppend(path, key) => format!(
-                "json_insert({}, '$[#]', CAST({} AS TEXT))",
-                self.expr(path),
-                self.expr(key)
-            ),
+            Expr::Premises(value) if self.pg => self.expr(*value),
+            Expr::Premises(value) => self.wrap("json(", *value, ")"),
+            Expr::Reference(name, key) => {
+                self.out.push('(');
+                self.text(&format!("{name}:"));
+                self.wrap(" || CAST(", *key, " AS TEXT))");
+            }
+            Expr::JsonExtract(item, i) => {
+                self.wrap("json_extract(", *item, "");
+                write!(self.out, ", '$[{i}]')").unwrap();
+            }
         }
     }
+
+    /// Compare the indexed timestamp to the endpoints of a floored epoch
+    /// unit. PostgreSQL timestamps have microsecond resolution.
+    fn epoch_range(&mut self, column: Node, op: Comparison, bound: Node, ms: bool) {
+        self.expr(column);
+        self.out
+            .push_str(if op == Comparison::Lt { " < " } else { " > " });
+        self.wrap(
+            "to_timestamp(LEAST(253402300800, GREATEST(-62135596801, (",
+            bound,
+            "::numeric / ",
+        );
+        self.out.push_str(if ms { "1000" } else { "1" });
+        self.out.push_str("))))");
+        if op == Comparison::Gt {
+            self.out.push_str(if ms {
+                " + INTERVAL '999 microseconds'"
+            } else {
+                " + INTERVAL '999999 microseconds'"
+            });
+        }
+    }
+
+    fn text(&mut self, value: &str) {
+        let escape = self.pg && value.contains('\\');
+        if escape {
+            self.out.push('E');
+        }
+        self.out.push('\'');
+        for ch in value.chars() {
+            if ch == '\'' || (escape && ch == '\\') {
+                self.out.push(ch);
+            }
+            self.out.push(ch);
+        }
+        self.out.push('\'');
+        if self.pg {
+            self.out.push_str("::text");
+        }
+    }
+}
+
+fn separator(all: bool) -> &'static str {
+    if all { " UNION ALL " } else { " UNION " }
 }

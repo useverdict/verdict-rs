@@ -678,6 +678,10 @@ export async function readArtifact(api, runId) {
       "scenarios-pg-aot": [19, ...aot],
       "scenarios-sqlite": [19, "rust-sqlite"],
       negative: [4, "rust-negative"],
+      fanout: [1, "rust-pg"],
+      "prove-fanout-pg": [1, "rust-pg"],
+      "prove-fanout-sqlite": [1, "rust-sqlite"],
+      "prove-fanout-level1": [1, "rust-level1"],
     };
     return report.mode === "smoke" &&
       report.suites.length === Object.keys(expected).length &&

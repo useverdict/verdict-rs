@@ -98,6 +98,35 @@ impl Clause {
             }))
     }
 
+    /// Visit the head first, then positive and negative inputs in rule order.
+    pub(crate) fn atoms_mut(&mut self) -> impl Iterator<Item = &mut Atom> {
+        std::iter::once(&mut self.head)
+            .chain(&mut self.joins)
+            .chain(self.tests.iter_mut().filter_map(|test| match test {
+                Test::Not(atom) => Some(atom),
+                _ => None,
+            }))
+    }
+
+    /// Propagate equality types in binding order, including chained aliases.
+    pub(crate) fn infer_equalities(
+        &self,
+        globals: &BTreeMap<String, String>,
+        known: &mut BTreeMap<String, String>,
+    ) {
+        for (name, source) in &self.equalities {
+            let ty = match source {
+                Term::Global(g) => globals.get(g),
+                Term::Var(v) => known.get(v),
+                Term::Literal(ty, _) => Some(ty),
+                Term::Wildcard => None,
+            };
+            if let Some(ty) = ty {
+                known.insert(name.clone(), ty.clone());
+            }
+        }
+    }
+
     /// Establish binding obligations before eliminating equalities.
     fn bind(&mut self) -> Result<(), String> {
         let mut bound: BTreeSet<String> = self
@@ -196,8 +225,6 @@ impl Program {
             if recursive.next().is_none() || recursive.next().is_some() {
                 continue;
             }
-            let mut seed = def.clone();
-            seed.clauses.retain(|c| !c.recursive);
             let mut used = false;
             let edge = (format!("#edge_{}", id.0), 2);
             for clause in &mut def.clauses {
@@ -244,6 +271,8 @@ impl Program {
                 }
             }
             if used {
+                let mut seed = def.clone();
+                seed.clauses.retain(|c| !c.recursive);
                 for clause in &mut seed.clauses {
                     clause.head.relation = edge.clone()
                 }
@@ -262,13 +291,7 @@ impl Program {
             for (relation, def) in &mut self.definitions {
                 for clause in &mut def.clauses {
                     let mut known = BTreeMap::new();
-                    let atoms = std::iter::once(&mut clause.head)
-                        .chain(&mut clause.joins)
-                        .chain(clause.tests.iter_mut().filter_map(|test| match test {
-                            Test::Not(a) => Some(a),
-                            _ => None,
-                        }));
-                    for (position, atom) in atoms.enumerate() {
+                    for (position, atom) in clause.atoms_mut().enumerate() {
                         let signature: Option<&Vec<String>> = signatures.get(&atom.relation);
                         let is_head = position == 0;
                         for (i, (term, ty)) in atom.terms.iter().zip(&mut atom.types).enumerate() {
@@ -284,24 +307,8 @@ impl Program {
                             }
                         }
                     }
-                    for (name, source) in &clause.equalities {
-                        let ty = match source {
-                            Term::Global(g) => self.globals.get(g),
-                            Term::Var(v) => known.get(v),
-                            Term::Literal(ty, _) => Some(ty),
-                            Term::Wildcard => None,
-                        };
-                        if let Some(ty) = ty {
-                            known.insert(name.clone(), ty.clone());
-                        }
-                    }
-                    let atoms = std::iter::once(&mut clause.head)
-                        .chain(&mut clause.joins)
-                        .chain(clause.tests.iter_mut().filter_map(|test| match test {
-                            Test::Not(a) => Some(a),
-                            _ => None,
-                        }));
-                    for atom in atoms {
+                    clause.infer_equalities(&self.globals, &mut known);
+                    for atom in clause.atoms_mut() {
                         for (term, ty) in atom.terms.iter().zip(&mut atom.types) {
                             if ty.is_empty() {
                                 if let Term::Var(v) = term {
@@ -362,7 +369,7 @@ impl Program {
     }
 
     /// Follow only edges whose literal and type constraints overlap.
-    fn stratify(&mut self) -> Result<(), String> {
+    pub(crate) fn stratify(&mut self) -> Result<(), String> {
         let mut edges = BTreeMap::<(&Relation, usize), Vec<((&Relation, usize), bool)>>::new();
         for (rel, def) in &self.definitions {
             for (i, clause) in def.clauses.iter().enumerate() {

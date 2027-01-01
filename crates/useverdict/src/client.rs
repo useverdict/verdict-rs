@@ -213,11 +213,12 @@ impl GeneralClient {
                         &filtered
                     }
                 };
-                let (plan, group) = plan::build_grouped(program, request, self.profile(), 0)?;
+                let (plan, group) = plan::lower(program, request, self.profile(), 0, None)?;
+                let (sql, origins) = crate::emit::template(&plan, self.profile());
                 let template = Arc::new(Template {
-                    sql: self.emit(&plan),
+                    sql,
                     columns: plan.columns,
-                    origins: plan.origins,
+                    origins,
                 });
                 let mut cache = self.cache.lock().map_err(|_| "Cache lock failed")?;
                 if cache.len() >= 256 {

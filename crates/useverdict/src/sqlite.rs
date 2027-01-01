@@ -16,10 +16,27 @@ pub struct Statement {
     pub columns: Vec<String>,
 }
 impl Statement {
-    /// Decode the first witness and return its facts in dependency order.
+    /// Decode the shortest witness and return its facts in dependency order.
     /// A missing row means the goal has no proof.
     pub fn witness(&self, rows: &[Vec<Value>]) -> Result<Option<Vec<crate::Fact>>, String> {
-        decode_witness(rows, &|tag, value| {
+        self.proof_rows(rows, false)
+    }
+
+    /// Decode a certificate using only positive atom derivations.
+    #[doc(hidden)]
+    pub fn positive_witness(
+        &self,
+        rows: &[Vec<Value>],
+    ) -> Result<Option<Vec<crate::Fact>>, String> {
+        self.proof_rows(rows, true)
+    }
+
+    fn proof_rows(
+        &self,
+        rows: &[Vec<Value>],
+        positive: bool,
+    ) -> Result<Option<Vec<crate::Fact>>, String> {
+        decode_witness(rows, positive, &|tag, value| {
             decode_value(tag.as_str().ok_or("Invalid proof type")?, value)
         })
     }
@@ -60,6 +77,7 @@ impl Statement {
             .prepare_cached(&self.sql)
             .map_err(|e| format!("{e}: {}", self.sql))?;
         let count = stmt.column_count();
+        let proof = count == 2 && stmt.column_name(0).ok() == Some("vertex");
         let mut rows = stmt
             .query(rusqlite::params_from_iter(
                 self.params.iter().map(parameter),
@@ -74,6 +92,7 @@ impl Statement {
                     ValueRef::Text(s) => {
                         Value::String(std::str::from_utf8(s).map_err(|e| e.to_string())?.into())
                     }
+                    ValueRef::Null if i == 0 && proof => Value::String(String::new()),
                     ValueRef::Integer(n) => Value::Int64(n),
                     _ => return Err("Unexpected SQLite result type".into()),
                 });
@@ -102,7 +121,7 @@ impl Statement {
         &self,
         db: &mut sqlx::SqliteConnection,
     ) -> Result<Vec<Vec<Value>>, String> {
-        use sqlx::{Row, TypeInfo, ValueRef};
+        use sqlx::{Column, Row, TypeInfo, ValueRef};
         let mut query = sqlx::query(&self.sql);
         for value in &self.params {
             query = match value {
@@ -121,6 +140,13 @@ impl Statement {
                 (0..row.len())
                     .map(|i| {
                         let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
+                        if raw.is_null()
+                            && i == 0
+                            && row.len() == 2
+                            && row.column(i).name() == "vertex"
+                        {
+                            return Ok(Value::String(String::new()));
+                        }
                         match raw.type_info().name() {
                             "TEXT" => row.try_get(i).map(Value::String),
                             "INTEGER" | "BOOLEAN" => row.try_get(i).map(Value::Int64),
@@ -170,6 +196,10 @@ impl<'a> SqliteSplitFactStore<'a> {
 
 pub fn decode_value(ty: &str, value: Value) -> Result<GroundTerm, String> {
     match (ty, value) {
+        ("int", Value::String(text)) => text
+            .parse::<i64>()
+            .map(|n| GroundTerm::Constant(Value::Int64(n)))
+            .map_err(|e| e.to_string()),
         ("boolean", Value::Int64(n)) if n == 0 || n == 1 => {
             Ok(GroundTerm::Constant(Value::Boolean(n == 1)))
         }
@@ -177,55 +207,4 @@ pub fn decode_value(ty: &str, value: Value) -> Result<GroundTerm, String> {
     }
 }
 
-pub(crate) fn decode_witness(
-    rows: &[Vec<Value>],
-    decode: &impl Fn(&serde_json::Value, Value) -> Result<GroundTerm, String>,
-) -> Result<Option<Vec<crate::Fact>>, String> {
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let [Value::String(tree)] = row.as_slice() else {
-        return Err("Invalid proof result".into());
-    };
-    let tree = serde_json::from_str(tree).map_err(|e| e.to_string())?;
-    let mut steps = vec![];
-    proof_steps(decode, &tree, &mut steps)?;
-    Ok(Some(steps))
-}
-
-fn proof_steps(
-    decode: &impl Fn(&serde_json::Value, Value) -> Result<GroundTerm, String>,
-    tree: &serde_json::Value,
-    steps: &mut Vec<crate::Fact>,
-) -> Result<(), String> {
-    let (root, children) = tree
-        .as_array()
-        .and_then(|nodes| nodes.split_first())
-        .ok_or("Empty proof tree")?;
-    for child in children {
-        proof_steps(decode, child, steps)?;
-    }
-    let (name, fields) = root
-        .as_array()
-        .and_then(|fields| fields.split_first())
-        .ok_or("Invalid proof step")?;
-    if fields.len() % 2 != 0 {
-        return Err("Incomplete proof term".into());
-    }
-    let mut terms = vec![];
-    for pair in fields.chunks_exact(2) {
-        let value = if let Some(b) = pair[1].as_bool() {
-            Value::Boolean(b)
-        } else if let Some(n) = pair[1].as_i64() {
-            Value::Int64(n)
-        } else {
-            Value::String(pair[1].as_str().ok_or("Invalid proof payload")?.into())
-        };
-        terms.push(decode(&pair[0], value)?);
-    }
-    steps.push(crate::Fact {
-        name: name.as_str().ok_or("Invalid proof predicate")?.into(),
-        terms,
-    });
-    Ok(())
-}
+pub(crate) use crate::witness::decode_witness;

@@ -77,7 +77,10 @@ fn compatible_actions_share_their_sql() {
     };
     let read_plan = plan("read");
     let view_plan = plan("view");
-    assert_eq!(read_plan.body, view_plan.body);
+    assert_eq!(
+        useverdict::postgres::emit(&read_plan),
+        useverdict::postgres::emit(&view_plan)
+    );
     assert_eq!(read_plan.origins, view_plan.origins);
     assert!(read_plan.params.contains(&Value::String("read".into())));
     assert!(view_plan.params.contains(&Value::String("view".into())));

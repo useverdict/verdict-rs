@@ -106,16 +106,12 @@ impl Runner<'_> {
             .map(|row| stmt.decode(row).map(|mut row| row.remove(0)))
             .collect()
     }
-    async fn proof(&mut self, stmt: Statement, positive: Statement) -> Result<Json, String> {
+    async fn proof(&mut self, stmt: Statement) -> Result<Json, String> {
         let rows = self.run(&stmt).await?;
-        let mut steps = stmt.witness(&rows)?.unwrap_or_default();
-        if !steps.is_empty() && stmt.sql != positive.sql {
-            steps = positive
-                .witness(&self.run(&positive).await?)?
-                .unwrap_or_default();
-        }
+        let steps = stmt.positive_witness(&rows)?.unwrap_or_default();
+        let value = !rows.is_empty();
         let steps=steps.iter().map(|fact|json!({"predicate":fact.name,"terms":fact.terms.iter().map(wire).collect::<Vec<_>>()})).collect::<Vec<_>>();
-        Ok(json!({"kind":"proof","value":!rows.is_empty(),"steps":steps}))
+        Ok(json!({"kind":"proof","value":value,"steps":steps}))
     }
 }
 fn values(rows: Vec<GroundTerm>) -> Json {

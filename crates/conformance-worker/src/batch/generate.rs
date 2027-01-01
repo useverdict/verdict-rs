@@ -247,8 +247,7 @@ fn authorization(
     }
 }
 
-/// Compile proof statements with symbolic bindings, including the positive
-/// certificate used when the full witness includes guards.
+/// Compile one proof statement with symbolic bindings.
 fn proof(program: &Program, request: &Value, op: &Value) -> Result<String, String> {
     use useverdict::plan::{self, Argument, Mode, Origin};
     let goal = fact(op)?;
@@ -269,28 +268,16 @@ fn proof(program: &Program, request: &Value, op: &Value) -> Result<String, Strin
         goal.terms.into_iter().map(Argument::Bound).collect(),
         Mode::Proof,
     );
-    let render = |program: &Program| -> Result<String, String> {
-        let plan = plan::build(program, &req, plan::DialectProfile::POSTGRES)?;
-        let sql = useverdict::postgres::emit(&plan);
-        let params=plan.origins.into_iter().map(|origin|match origin{
+    let plan = plan::build(program, &req, plan::DialectProfile::POSTGRES)?;
+    let sql = useverdict::postgres::emit(&plan);
+    let params=plan.origins.into_iter().map(|origin|match origin{
             Origin::Argument(i)=>Ok(format!(r#"term(&op["terms"][{i}])?.value()"#)),
             Origin::Global(key)=>Ok(format!(r#"term(&request["runtimeBindings"][{key:?}])?.value()"#)),
             Origin::ContextColumn(rows,j)=>Ok(format!(r#"Value::Array([{}].into_iter().map(|i|term(&request["contextFacts"][i]["terms"][{j}]).map(|v|v.value())).collect::<Result<_,_>>()?)"#,rows.iter().map(usize::to_string).collect::<Vec<_>>().join(","))),
             _=>Err("Unexpected proof input"),
         }).collect::<Result<Vec<_>,_>>()?.join(",");
-        Ok(format!(
-            "Statement{{sql:{sql:?}.into(),params:vec![{params}],columns:vec![]}}"
-        ))
-    };
-    let mut positive = program.clone();
-    for def in positive.definitions.values_mut() {
-        def.clauses
-            .retain(|c| c.tests.is_empty() && c.literal_filters.is_empty());
-    }
     Ok(format!(
-        "runner.proof({},{}).await",
-        render(program)?,
-        render(&positive)?
+        "runner.proof(Statement{{sql:{sql:?}.into(),params:vec![{params}],columns:vec![]}}).await"
     ))
 }
 

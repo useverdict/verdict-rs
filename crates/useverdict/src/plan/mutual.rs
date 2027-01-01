@@ -2,7 +2,7 @@ use super::*;
 
 impl Planner<'_> {
     /// Lower a mutually recursive component into one tagged work table.
-    pub(super) fn mutual(&mut self, id: &Relation) -> Result<Option<Input>, String> {
+    pub(super) fn mutual(&mut self, id: &Relation) -> Result<Option<Node>, String> {
         fn reachable<'a>(
             graph: &BTreeMap<&'a Relation, Vec<&'a Relation>>,
             start: &'a Relation,
@@ -34,95 +34,77 @@ impl Planner<'_> {
             return Ok(None);
         }
         let width = members.iter().map(|member| member.1).max().unwrap();
-        let proof = self.request.mode == Mode::Proof;
+        let proof = self.request.mode == Mode::Proof && !self.denial;
         let name = self.cte_name(true);
-        let mut columns = vec!["member".to_owned()];
-        for i in 0..width {
-            columns.push(format!("t{i}_tag"));
-            columns.push(format!("t{i}_value"));
-        }
-        if proof {
-            columns.extend(["proof".into(), "path".into()]);
+        // A shared position can use one native column when the members
+        // that populate it agree on their logical and physical types.
+        let mut types = vec![String::new(); width];
+        for (i, ty) in types.iter_mut().enumerate() {
+            let mut candidates = members
+                .iter()
+                .flat_map(|member| {
+                    let def = &self.program.definitions[member];
+                    def.types
+                        .get(i)
+                        .into_iter()
+                        .chain(def.clauses.iter().filter_map(|rule| rule.head.types.get(i)))
+                })
+                .filter(|ty| !ty.is_empty());
+            if let Some(first) = candidates.next() {
+                if concrete(first) && candidates.all(|other| other == first) {
+                    *ty = first.clone();
+                }
+            }
         }
         let pg = self.profile.array_scans;
-        let layout = |arity| Layout {
-            types: vec![String::new(); arity],
-            uuid: vec![false; arity],
+        let uuid = (0..width)
+            .map(|i| {
+                pg && members
+                    .iter()
+                    .filter(|member| member.1 > i)
+                    .all(|member| self.storage[member][i])
+            })
+            .collect::<Vec<_>>();
+        let layout = |arity, index| Layout {
+            types: types[..arity].to_vec(),
+            uuid: uuid[..arity].to_vec(),
             pg,
             live: vec![true; arity],
-            proof,
-            path: proof,
+            inline: false,
+            walk: proof.then(|| name.clone()),
+            member: Some(index),
         };
-        for member in &members {
-            self.inputs.insert(
-                member.clone(),
-                Input {
-                    source: Source::Table(name.clone()),
-                    layout: layout(member.1),
-                },
-            );
+        let mut columns = vec!["member".to_owned()];
+        columns.extend(layout(width, 0).columns());
+        for (index, member) in members.iter().enumerate() {
+            let node = self.arena.add(Tree::Scan(
+                Source::Table(name.clone()),
+                layout(member.1, index),
+            ));
+            self.inputs.insert(member.clone(), node);
             self.visiting.insert(member.clone());
         }
         let mut seeds = Vec::new();
         let mut steps = Vec::new();
         for (member_index, member) in members.iter().enumerate() {
             let def = &self.program.definitions[member];
-            let row_layout = layout(member.1);
+            let row_layout = layout(member.1, member_index);
             let demand = vec![None; member.1];
-            let finish = |query: Query| -> Query {
-                let Query::Select(mut block) = query else {
-                    unreachable!()
-                };
+            let finish = |mut block: SelectBlock| {
                 block.projection.retain(|(_, name)| name != "unit");
                 block
                     .projection
                     .insert(0, (Expr::Integer(member_index as i64), "member".into()));
-                let position = 1 + 2 * member.1;
-                for i in member.1..width {
-                    block.projection.insert(
-                        position + 2 * (i - member.1),
-                        (Expr::Null, format!("t{i}_tag")),
-                    );
-                    block.projection.insert(
-                        position + 2 * (i - member.1) + 1,
-                        (Expr::Null, format!("t{i}_value")),
-                    );
+                for column in &columns[block.projection.len()..] {
+                    block.project(Expr::Null, column);
                 }
                 Query::Select(block)
             };
-            for mapping in &def.mappings {
-                let (block, slots) = self.mapped(member, mapping)?;
-                seeds.push(finish(self.finish(
-                    member,
-                    &row_layout,
-                    block,
-                    slots,
-                    &demand,
-                    (vec![], None),
-                )));
-            }
-            if def.declared
-                && self.program.database.is_none()
-                && def.mappings.is_empty()
-                && self.store.is_none_or(|store| {
-                    store
-                        .data()
-                        .tables
-                        .iter()
-                        .any(|t| t.predicate.name == member.0 && t.predicate.arity == member.1)
-                })
-            {
-                let (block, slots) = self.split(member, def);
-                let children = vec![];
-                seeds.push(finish(self.finish(
-                    member,
-                    &row_layout,
-                    block,
-                    slots,
-                    &demand,
-                    (children, None),
-                )));
-            }
+            seeds.extend(
+                self.base_arms(member, &row_layout, &demand, &demand)?
+                    .into_iter()
+                    .map(finish),
+            );
             if def.context || (def.declared && self.program.database.is_none()) {
                 for (i, (predicate, row)) in self.request.context.iter().enumerate() {
                     if predicate != &member.0 || row.len() != member.1 {
@@ -139,7 +121,7 @@ impl Planner<'_> {
                         SelectBlock::default(),
                         slots,
                         &demand,
-                        (vec![], None),
+                        vec![],
                     )));
                 }
             }
@@ -152,7 +134,7 @@ impl Planner<'_> {
                 if recursive.len() > 1 {
                     return Err("nonlinear-recursion".into());
                 }
-                let (mut block, slots, children, mut path) = self.clause(clause, &demand)?;
+                let (mut block, slots, children) = self.lower(clause, &demand)?;
                 if let Some(atom) = recursive.first() {
                     let source = block
                         .from
@@ -164,27 +146,15 @@ impl Planner<'_> {
                         .iter()
                         .position(|member| member == &atom.relation)
                         .unwrap();
-                    block.test(Expr::col(&alias, "member").eq(Expr::Integer(tag as i64)));
-                    if proof {
-                        path = Some(Expr::col(&alias, "path"));
-                    }
-                    steps.push(finish(self.finish(
-                        member,
-                        &row_layout,
-                        block,
-                        slots,
-                        &demand,
-                        (children, path),
-                    )));
+                    block.test(
+                        Expr::col(&alias, "member").eq(Expr::Integer(tag as i64), &self.arena),
+                    );
+                }
+                let row = finish(self.finish(member, &row_layout, block, slots, &demand, children));
+                if recursive.is_empty() {
+                    seeds.push(row);
                 } else {
-                    seeds.push(finish(self.finish(
-                        member,
-                        &row_layout,
-                        block,
-                        slots,
-                        &demand,
-                        (children, path),
-                    )));
+                    steps.push(row);
                 }
             }
         }
@@ -194,10 +164,9 @@ impl Planner<'_> {
                 let value = if pg {
                     let ty = match column.as_str() {
                         "member" => "integer",
-                        "proof" | "path" => "jsonb",
                         _ => "text",
                     };
-                    Expr::Native(Box::new(Expr::Null), ty.into())
+                    Expr::Native(self.arena.expr(Expr::Null), ty.into())
                 } else {
                     Expr::Null
                 };
@@ -210,18 +179,18 @@ impl Planner<'_> {
         self.ctes.push(CTE {
             name: name.clone(),
             columns,
-            body: if pg {
-                recursive_body(seeds, &name)
+            body: self.arena.query(if pg {
+                recursive_body(seeds, &name, false, &self.arena)
             } else {
-                compound(seeds, false)
-            },
+                compound(seeds, false, &self.arena)
+            }),
         });
         for (index, member) in members.iter().enumerate() {
-            let row_layout = layout(member.1);
+            let row_layout = layout(member.1, index);
             let alias = self.alias();
             let mut block = SelectBlock::default();
             block.join(Source::Table(name.clone()), alias.clone());
-            block.test(Expr::col(&alias, "member").eq(Expr::Integer(index as i64)));
+            block.test(Expr::col(&alias, "member").eq(Expr::Integer(index as i64), &self.arena));
             for column in row_layout.columns() {
                 let value = if column == "unit" {
                     Expr::Integer(1)
@@ -230,15 +199,13 @@ impl Planner<'_> {
                 };
                 block.project(value, &column);
             }
-            self.inputs.insert(
-                member.clone(),
-                Input {
-                    source: Source::Derived(Box::new(Query::Select(block))),
-                    layout: row_layout,
-                },
-            );
+            let node = self.arena.add(Tree::Scan(
+                Source::Derived(self.arena.query(Query::Select(block))),
+                row_layout,
+            ));
+            self.inputs.insert(member.clone(), node);
             self.visiting.remove(member);
         }
-        Ok(self.inputs.get(id).cloned())
+        Ok(self.inputs.get(id).copied())
     }
 }

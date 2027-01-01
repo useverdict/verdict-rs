@@ -60,8 +60,9 @@ function recordNegative(seed, score) {
 
 function invoke(args) {
   const command = cli.endsWith('.js') ? [process.execPath, cli] : [cli];
-  const result = spawnSync(command[0], [...command.slice(1), ...args, '--json', '--out-dir', outDir], {
-    encoding: 'utf8', timeout: 300000,
+  if (!args[0].endsWith('fanout')) args.push('--out-dir', outDir);
+  const result = spawnSync(command[0], [...command.slice(1), ...args, '--json'], {
+    encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 300000,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) console.error(result.stderr);
@@ -104,6 +105,8 @@ async function runNegative() {
 function runGated(suite, active) {
   suiteStarted = performance.now();
   const args = [suite.split('-')[0], '--baseline', baselinePath, '--manifest', manifestPath];
+  args.push('--quality-gates', '--max-union-branches', '10', '--max-repeated-table-refs', '4', '--max-sql-bytes', '12000');
+  if (!suite.startsWith('scenarios-')) args.push('--include-prove');
   if (mode === 'full') args.push('--replay-baseline');
   const isScenarioSuite = suite.startsWith('scenarios-');
   const dialect = active[0].dialect;
@@ -145,6 +148,26 @@ function runGated(suite, active) {
   }
 }
 
+// These campaigns report operation metrics instead of seed scores.
+function runFanout(id, target, args) {
+  suiteStarted = performance.now();
+  const result = invoke([...args, '--worker', workerArg(target, '--stdio')]);
+  const summary = JSON.parse(result.stdout);
+  assert.ok(Array.isArray(summary.issues));
+  const failed = summary.issues.length > 0;
+  assert.equal(summary.fatal, failed);
+  assert.equal(result.status, failed ? 1 : 0);
+  recordTarget(id, target, 1, {
+    passed: Number(!failed), newFailed: Number(failed), knownFailed: 0, skipped: 0,
+    signatures: failed ? {[args[0]]: summary.issues.length} : {},
+  });
+  const campaign = results.get(id);
+  campaign.fatal = failed;
+  campaign.exitCode = result.status;
+  campaign.diagnostics = summary.issues;
+  console.error(id, JSON.stringify({actualRows: summary.actualRows, steps: summary.steps}));
+}
+
 const active = targets.map(t => {
   const suite = t.target === 'rust-level1' ? 'level1' : 'level2-' + t.dialect;
   const capability = t.target.endsWith('-inline') ? 'inline-sql'
@@ -162,6 +185,12 @@ for (const dialect of ['pg', 'sqlite']) {
   suites.set('scenarios-' + dialect, suites.get('level2-' + dialect));
 }
 for (const [suite, group] of suites) runGated(suite, group);
+runFanout('fanout', 'rust-pg', ['fanout', '--rows', '5000', '--max-actual-rows', '50']);
+runFanout('prove-fanout-pg', 'rust-pg', [
+  'prove-fanout', '--dialect', 'pg', '--level', '2', '--max-actual-rows', '5000',
+]);
+runFanout('prove-fanout-sqlite', 'rust-sqlite', ['prove-fanout', '--dialect', 'sqlite', '--level', '2']);
+runFanout('prove-fanout-level1', 'rust-level1', ['prove-fanout', '--dialect', 'sqlite', '--level', '1']);
 await runNegative();
 for (const entry of baseline) {
   const local = entry.suite === 'negative';
