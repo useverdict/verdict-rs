@@ -55,6 +55,9 @@ struct Renderer<'a> {
     pg: bool,
     binds: Option<BindOrder>,
     out: String,
+    uses: BTreeMap<Node, usize>,
+    mapped: BTreeMap<Node, String>,
+    counting: bool,
 }
 impl<'a> Renderer<'a> {
     fn new(plan: &'a SqlPlan, pg: bool) -> Self {
@@ -64,6 +67,9 @@ impl<'a> Renderer<'a> {
             limit: usize::MAX,
             binds: None,
             out: String::new(),
+            uses: BTreeMap::new(),
+            mapped: BTreeMap::new(),
+            counting: false,
         }
     }
 
@@ -83,12 +89,24 @@ impl<'a> Renderer<'a> {
     /// Render the arena in output order, assigning each surviving bind
     /// its first-use position while appending to a single statement buffer.
     fn plan(&mut self, plan: &SqlPlan) -> String {
-        if !plan.ctes.is_empty() {
+        if plan.share_tables {
+            self.share_sources(plan);
+        }
+        if !plan.ctes.is_empty() || !self.mapped.is_empty() {
             self.out.push_str(if plan.recursive {
                 "WITH RECURSIVE "
             } else {
                 "WITH "
             });
+            for (query, name) in self.mapped.clone() {
+                self.out.push_str(&quote(&name));
+                self.out.push_str(" AS NOT MATERIALIZED (");
+                self.query(query);
+                self.out.push_str("), ");
+            }
+            if plan.ctes.is_empty() {
+                self.out.truncate(self.out.len() - 2);
+            }
             for (i, cte) in plan.ctes.iter().enumerate() {
                 if i > 0 {
                     self.out.push_str(", ");
@@ -119,6 +137,45 @@ impl<'a> Renderer<'a> {
         self.query(plan.body);
         std::mem::take(&mut self.out)
     }
+    /// Count reachable uses in rendering order. A mapping union is a single
+    /// logical input with a reusable projection.
+    fn share_sources(&mut self, plan: &SqlPlan) {
+        self.counting = true;
+        let mut reserved = std::collections::BTreeSet::new();
+        for node in self.nodes {
+            if let Tree::Query(Query::Select(row)) = node {
+                for join in &row.from {
+                    if let Source::Table(table) = &join.source {
+                        reserved.insert(table.rsplit('.').next().unwrap().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        let mut serial = 0;
+        let mut name = || loop {
+            let name = format!("mapped_source_{serial}");
+            serial += 1;
+            if reserved.insert(name.clone()) {
+                break name;
+            }
+        };
+        for cte in &plan.ctes {
+            self.query(cte.body);
+        }
+        self.query(plan.body);
+        for query in &plan.mapped_sources {
+            let count = self.uses.get(query).copied().unwrap_or(0);
+            if count > 1 && (count > 4 || matches!(self.relation(*query), Query::Union { .. })) {
+                self.mapped.insert(*query, name());
+            }
+        }
+        self.counting = false;
+        self.out.clear();
+        if self.binds.is_some() {
+            self.binds = Some(BindOrder::default());
+        }
+    }
+
     fn recursive_start(&self, arms: &[Node], name: &str) -> Option<usize> {
         arms.iter().position(
             |arm| matches!(self.relation(*arm), Query::Select(block) if block.scan_position(name).is_some()),
@@ -244,7 +301,15 @@ impl<'a> Renderer<'a> {
     }
 
     fn source(&mut self, source: &Source<Node>) {
+        if self.counting
+            && let Source::Derived(query) = source
+        {
+            *self.uses.entry(*query).or_default() += 1;
+        }
         match source {
+            Source::Derived(query) if self.mapped.contains_key(query) => {
+                self.out.push_str(&quote(&self.mapped[query]))
+            }
             Source::Table(name) if self.pg => self.out.push_str(&crate::postgres::relation(name)),
             Source::Table(name) => self.out.push_str(&quote(name)),
             Source::Derived(query) | Source::Lateral(query) => {

@@ -109,7 +109,7 @@ pub fn module(bundle: &Value, mode: ModeSelection) -> Result<String, String> {
                     }
                     match kind {
                         "filter" => format!(
-                            "let candidates=terms(&op[\"candidates\"])?;let mut allowed=BTreeSet::new();{calls} Ok(json!({{\"kind\":\"values\",\"values\":candidates.iter().filter(|v|allowed.contains(*v)).map(wire).collect::<Vec<_>>()}}))"
+                            "let candidates=terms(&op[\"candidates\"])?;let mut allowed=BTreeSet::<GroundTerm>::new();{calls} Ok(json!({{\"kind\":\"values\",\"values\":candidates.iter().filter(|v|allowed.contains(*v)).map(wire).collect::<Vec<_>>()}}))"
                         ),
                         "sql.exists" | "sql.enumerate" => format!(
                             "let domain=terms(&op[\"candidateDomain\"])?;let mut rows=Vec::new();{calls} Ok(values(rows))"
@@ -210,6 +210,15 @@ fn authorization(
     action: &str,
     resource: &str,
 ) -> String {
+    // A statically denied call needs neither a generated statement nor a
+    // round trip. Mixed candidate domains still execute their live groups.
+    if useverdict::internal::static_denial(client.program(), actor, action, resource) {
+        return match kind {
+            "authorize" => r#"Ok(json!({"kind":"boolean","value":false}))"#.into(),
+            "enumerate" => "Ok(values(Vec::new()))".into(),
+            _ => String::new(),
+        };
+    }
     let name = format!("{actor}_{action}_{resource}")
         .to_ascii_lowercase()
         .replace('-', "_");

@@ -622,8 +622,11 @@ impl Parser {
             })
             .collect();
         let mut result = vec![Vec::new()];
-        for factor in &mut factors {
-            if let Some(filter) = literal_group(factor, &supplied) {
+        let last = factors.len().saturating_sub(1);
+        for (index, factor) in factors.iter_mut().enumerate() {
+            if (self.program.database.is_none() || index == last)
+                && let Some(filter) = literal_group(factor, &supplied)
+            {
                 *factor = vec![vec![filter]]
             }
             if result.len() * factor.len() > 8 {

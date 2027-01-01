@@ -130,3 +130,37 @@ fn compatible_actions_share_their_sql() {
         assert!(check.contains(&format!("{action:?}")));
     }
 }
+
+#[test]
+fn context_columns_follow_host_parameters_in_fact_order() {
+    use useverdict::{AuthorizationClient, Fact, GroundTerm, Value};
+    let client = AuthorizationClient::postgres(
+        r#"
+        @database("postgres");
+        @context declare grant(User, Doc);
+        allow(u, "read", d) if grant(u, d);
+    "#,
+    )
+    .unwrap();
+    let identity = |ty: &str, id: &str| GroundTerm::Identity {
+        type_name: ty.into(),
+        id: id.into(),
+    };
+    let facts = [("a", "x"), ("b", "y")].map(|(actor, doc)| Fact {
+        name: "grant".into(),
+        terms: vec![identity("User", actor), identity("Doc", doc)],
+    });
+    let mut params = vec![Value::String("a".into()), Value::String("x".into())];
+    let sql = useverdict_build::sqlgen::expand_with_context(
+        &client, "SELECT d.id FROM (VALUES ($2)) AS d(id) WHERE verdict.is_authorized(User($1), 'read', Doc(d.id))",
+        &Default::default(), &facts, &mut params,
+    ).unwrap();
+    assert!(sql.contains("$3") && sql.contains("$4"), "{sql}");
+    assert_eq!(
+        params[2..],
+        [
+            Value::Array(vec![Value::String("a".into()), Value::String("b".into())]),
+            Value::Array(vec![Value::String("x".into()), Value::String("y".into())]),
+        ]
+    );
+}

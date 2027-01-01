@@ -51,7 +51,9 @@ impl Planner<'_> {
             return false;
         }
         let mut found = false;
-        for m in self.program.definitions.values().flat_map(|d| &d.mappings) {
+        // A sliced program may omit the mapping that determines the
+        // physical type of a literal-only result.
+        for m in self.catalog.definitions.values().flat_map(|d| &d.mappings) {
             for (logical, (name, storage)) in m.types.iter().zip(&m.columns) {
                 if logical == ty && !name.is_empty() {
                     if storage != "uuid" {
@@ -301,7 +303,17 @@ impl Planner<'_> {
     ) -> Result<(SelectBlock, Vec<Slot>), String> {
         let alias = self.alias();
         let mut block = SelectBlock::default();
-        let range = self.range_position(id);
+        let range = if self.program.database.is_some()
+            && self.request.predicate == "authorize"
+            && self.request.mode == Mode::Bindings
+            && self.demands.get(id).is_some_and(|args| {
+                args.iter()
+                    .all(|slot| slot.as_ref().is_none_or(|s| s.value == Expr::Null))
+            }) {
+            Some(0)
+        } else {
+            self.range_position(id)
+        };
         block.join(Source::Table(mapping.table.clone()), alias.clone());
         let mut slots = vec![];
         for (i, (name, storage)) in mapping.columns.iter().enumerate() {
@@ -523,14 +535,61 @@ impl Planner<'_> {
         }
         Some(rule)
     }
+    /// A literal choice on an invariant argument remains valid when the
+    /// direction of the edge changes. Keep its filter on the reversed step.
+    fn walk_step(&self, def: &Definition) -> Option<crate::clause::LinearStep> {
+        if self.program.database.is_none()
+            || self.request.predicate == "authorize"
+            || self.request.mode == Mode::Proof
+        {
+            return def.linear_step();
+        }
+        let rule = def.clauses.iter().find(|rule| rule.recursive)?;
+        if rule.literal_filters.is_empty() {
+            return def.linear_step();
+        }
+        let mut plain = def.clone();
+        for clause in &mut plain.clauses {
+            clause.literal_filters.clear();
+        }
+        let mut step = plain.linear_step()?;
+        if rule.literal_filters.iter().any(|(term, _)| {
+            !rule.head.terms.contains(term) || rule.head.terms[step.moving] == *term
+        }) {
+            return None;
+        }
+        step.rule = rule.clone();
+        Some(step)
+    }
+
     /// A reverse walk needs a single native endpoint shared by the edge and
     /// every contributing producer. Otherwise use the ordinary recursive rule.
     pub(super) fn reverse_target(&self, def: &Definition, demand: &Demand) -> Option<usize> {
-        if self.request.traversal.is_none() && self.request.mode != Mode::Check {
+        if self.request.traversal.is_none()
+            && self.request.mode != Mode::Check
+            && self.program.database.is_none()
+        {
             return None;
         }
-        let step = def.linear_step()?;
-        if def.strict_closure(&step) || self.request.mode == Mode::Proof {
+        let step = self.walk_step(def)?;
+        if self.program.database.is_some()
+            && demand.iter().any(|d| {
+                d.as_ref().is_none_or(|s| {
+                    s.value == Expr::Null
+                        || self
+                            .arena
+                            .column(self.arena.expr(s.value.clone()))
+                            .is_some()
+                })
+            })
+        {
+            return None;
+        }
+        if (def.strict_closure(&step)
+            && (self.program.database.is_none() || self.request.predicate == "authorize"))
+            || self.request.mode == Mode::Proof
+            || (self.program.database.is_some() && !def.clauses.iter().any(|c| !c.recursive))
+        {
             return None;
         }
         let key = demand[step.moving].as_ref()?;
@@ -695,7 +754,7 @@ impl Planner<'_> {
 
     /// Literal and type restrictions can break a syntactic self edge.
     /// Lower that demand through the same base scans and rule pipeline.
-    fn relation(
+    pub(super) fn relation(
         &mut self,
         id: &Relation,
         demand: Demand,
@@ -753,7 +812,8 @@ impl Planner<'_> {
             walk: (proof && recursive).then(|| name.clone()),
             member: None,
         };
-        let shared = restricted.is_none() && self.uses.get(id).copied().unwrap_or(0) > 1;
+        let mapped = self.program.database.is_some() && !proof;
+        let shared = restricted.is_none() && !mapped && self.uses.get(id).copied().unwrap_or(0) > 1;
         let replayed = restricted.is_none()
             && proof
             && !recursive
@@ -772,14 +832,23 @@ impl Planner<'_> {
         if restricted.is_none() && !self.visiting.insert(id.clone()) {
             return Err(format!("Unsupported recursive call to {}", id.0));
         }
-        let mut seed_demand = demand.clone();
+        let mut seed_demand = if mapped
+            && def.clauses.is_empty()
+            && def.mappings.len() + usize::from(def.context) > 1
+            && !self.visiting.is_empty()
+            && self.visiting.len() > 1
+        {
+            vec![None; id.1]
+        } else {
+            demand.clone()
+        };
         let reverse_target = self.reverse_target(def, &demand);
         if let Some(pos) = reverse_target {
             seed_demand[pos] = None;
         }
         let mut arms = self.base_arms(id, &layout, &demand, &seed_demand)?;
         if def.context || (def.declared && self.program.database.is_none()) {
-            if self.profile.array_scans {
+            if self.profile.array_scans || mapped {
                 let mut groups = BTreeMap::<Vec<&str>, Vec<usize>>::new();
                 for (i, (name, row)) in self.request.context.iter().enumerate() {
                     if name == predicate_name(id) && row.len() == id.1 {
@@ -789,20 +858,54 @@ impl Planner<'_> {
                             .push(i);
                     }
                 }
+                if groups.is_empty() && def.context && mapped {
+                    groups.insert(def.types.iter().map(String::as_str).collect(), Vec::new());
+                }
                 for (types, rows) in groups {
                     let alias = self.alias();
                     let mut block = SelectBlock::default();
                     let arrays = types
                         .iter()
                         .enumerate()
-                        .map(|(j, ty)| self.bind(Origin::ContextColumn(rows.clone(), j), ty).value)
+                        .map(|(j, ty)| {
+                            if rows.is_empty() && self.profile.array_scans {
+                                Expr::Native(
+                                    self.arena.expr(Expr::Text("{}".into())),
+                                    match *ty {
+                                        "int" => "bigint[]",
+                                        "boolean" => "boolean[]",
+                                        _ => "text[]",
+                                    }
+                                    .into(),
+                                )
+                            } else {
+                                self.bind(Origin::ContextColumn(rows.clone(), j), ty).value
+                            }
+                        })
                         .collect();
-                    block.join(Source::Unnest(arrays), alias.clone());
+                    if self.profile.array_scans {
+                        block.join(Source::Unnest(arrays), alias.clone());
+                    } else {
+                        for (i, value) in arrays.into_iter().enumerate() {
+                            let name = format!("{alias}_{i}");
+                            block.join(Source::JsonEach(value), name.clone());
+                            if i > 0 {
+                                block.from[i].on.push(
+                                    Expr::col(&name, "key")
+                                        .eq(Expr::col(&format!("{alias}_0"), "key"), &self.arena),
+                                );
+                            }
+                        }
+                    }
                     let slots = types
                         .iter()
                         .enumerate()
                         .map(|(j, ty)| {
-                            let value = Expr::col(&alias, &format!("c{j}"));
+                            let value = if self.profile.array_scans {
+                                Expr::col(&alias, &format!("c{j}"))
+                            } else {
+                                Expr::col(&format!("{alias}_{j}"), "value")
+                            };
                             let value = if self.uuid_type(ty) {
                                 Expr::Native(
                                     self.arena
@@ -840,7 +943,10 @@ impl Planner<'_> {
         }
         for step in [false, true] {
             if step {
-                if let Some(step) = def.linear_step().filter(|_| recursive && !proof) {
+                if recursive && arms.is_empty() {
+                    arms.push(layout.empty(&self.arena));
+                }
+                if let Some(step) = self.walk_step(def).filter(|_| recursive && !proof) {
                     if let Some(reverse) =
                         self.reverse_walk(&step, &demand, &layout, &name, &arms)?
                     {
@@ -848,7 +954,8 @@ impl Planner<'_> {
                         self.inputs.insert(id.clone(), reverse);
                         return Ok(reverse);
                     }
-                    if !self.reverse.contains_key(id)
+                    if !mapped
+                        && !self.reverse.contains_key(id)
                         && !demand
                             .iter()
                             .any(|slot| slot.as_ref().is_some_and(|s| s.value != Expr::Null))
@@ -880,6 +987,26 @@ impl Planner<'_> {
                 if step != is_step || !accepts(&clause.head, &demand) {
                     continue;
                 }
+                // Keep demand collection intact so recursive dependencies
+                // remain available to denials even when every grant is covered.
+                if mapped
+                    && self.request.predicate == "authorize"
+                    && id.0 == "allow"
+                    && let [helper] = clause.joins.as_slice()
+                    && self.program.definitions[&helper.relation].clauses.len() > 1
+                    && let Some(deny) = self.program.definitions.get(&("deny".into(), id.1))
+                    && deny.clauses.iter().any(|denial| {
+                        denial.head.terms == clause.head.terms
+                            && denial.head.types == clause.head.types
+                            && denial.joins == clause.joins
+                            && denial.equalities == clause.equalities
+                            && denial.literal_filters == clause.literal_filters
+                            && denial.unbound == clause.unbound
+                            && denial.tests.iter().all(|test| clause.tests.contains(test))
+                    })
+                {
+                    continue;
+                }
                 let clause = if clause.recursive {
                     reversed.as_ref().unwrap_or(clause)
                 } else {
@@ -895,12 +1022,13 @@ impl Planner<'_> {
                     None
                 };
                 let clause = contracted.as_ref().unwrap_or(clause);
-                let (block, slots, children) = self.lower(clause, &seed_demand)?;
-                let arm = self.finish(id, &layout, block, slots, &seed_demand, children);
-                if !recursive && !proof {
-                    alternatives.push(arm);
-                } else {
-                    arms.push(arm);
+                for (block, slots, children) in self.lower(clause, &seed_demand)? {
+                    let arm = self.finish(id, &layout, block, slots, &seed_demand, children);
+                    if !recursive && !proof && !mapped {
+                        alternatives.push(arm);
+                    } else if !arm.tests.contains(&Expr::False) || !mapped {
+                        arms.push(arm);
+                    }
                 }
             }
             let domain = self.alias();
@@ -912,14 +1040,58 @@ impl Planner<'_> {
         if arms.is_empty() {
             arms.push(layout.empty(&self.arena));
         }
+        if mapped
+            && !recursive
+            && !def.clauses.is_empty()
+            && self.request.mode == Mode::Bindings
+            && arms.len() > 1
+        {
+            let free = self
+                .request
+                .args
+                .iter()
+                .enumerate()
+                .filter(|(_, arg)| matches!(arg, Argument::Free(_)))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            let authorization = self.request.predicate == "authorize";
+            if let [slot] = free.as_slice()
+                && (if authorization {
+                    matches!(id.0.as_str(), "allow" | "deny")
+                } else {
+                    self.request.predicate == id.0
+                })
+            {
+                if authorization {
+                    for row in &mut arms {
+                        for (i, bound) in demand.iter().enumerate() {
+                            if let Some(bound) = bound
+                                && bound.value != Expr::Null
+                                && let Some((value, _)) = row
+                                    .projection
+                                    .iter_mut()
+                                    .find(|(_, name)| *name == format!("t{i}"))
+                                && *value != Expr::Null
+                            {
+                                *value = bound.value.clone();
+                            }
+                        }
+                    }
+                }
+                arms = self.group_projection(arms, *slot, authorization);
+            }
+        }
         if !recursive
             && !proof
             && arms.len() > 1
+            && (!mapped
+                || (self.bound_query() && self.request.predicate == id.0)
+                || (self.request.predicate == "authorize" && !def.clauses.is_empty()))
             && demand
                 .iter()
                 .all(|s| s.as_ref().is_some_and(|s| s.value != Expr::Null))
             && def.clauses.iter().all(|c| c.unbound.is_empty())
-            && !def.declared
+            && (!def.declared || self.bound_query())
         {
             let mut block = SelectBlock::default();
             let slots = demand
@@ -932,6 +1104,7 @@ impl Planner<'_> {
         }
         if !recursive
             && !proof
+            && !mapped
             && arms.len() > 1
             && arms
                 .iter()
@@ -952,9 +1125,25 @@ impl Planner<'_> {
             }
             arms = vec![block];
         }
+        if recursive && self.profile.array_scans && mapped {
+            for row in &mut arms {
+                for (value, name) in &mut row.projection {
+                    if let Some(i) = name.strip_prefix('t').and_then(|n| n.parse::<usize>().ok())
+                        && !layout.uuid[i]
+                        && !matches!(layout.types[i].as_str(), "int" | "boolean")
+                        && !matches!(value, Expr::Collate(_))
+                    {
+                        if matches!(value, Expr::Native(_, ty) if ty == "text") {
+                            *value = Expr::Cast(self.arena.expr(value.clone()), Storage::Text);
+                        }
+                        *value = value.clone().collate(&self.arena);
+                    }
+                }
+            }
+        }
         let arms = arms.into_iter().map(Query::Select).collect();
         let body = if recursive && self.profile.array_scans {
-            recursive_body(arms, &name, false, &self.arena)
+            recursive_body(arms, &name, &self.arena)
         } else {
             compound(
                 arms,
@@ -985,12 +1174,178 @@ impl Planner<'_> {
         } else {
             Source::Derived(self.arena.query(body))
         };
+        if mapped
+            && def.clauses.is_empty()
+            && def.mappings.len() + usize::from(def.context) > 1
+            && let Source::Derived(query) = source
+        {
+            self.mapped_sources.insert(query);
+        }
         let input = self.arena.add(Tree::Scan(source, layout));
         if restricted.is_none() {
             self.inputs.insert(id.clone(), input);
         }
         Ok(input)
     }
+    /// Share the projecting scan only when the alternatives have the same
+    /// physical lookup. Unfiltered projections retain independent index seeks.
+    fn group_projection(
+        &self,
+        arms: Vec<SelectBlock>,
+        slot: usize,
+        authorization: bool,
+    ) -> Vec<SelectBlock> {
+        let column = format!("t{slot}");
+        let projected = |row: &SelectBlock| {
+            let (value, _) = row.projection.iter().find(|(_, name)| *name == column)?;
+            self.arena.column(self.arena.expr(value.clone()))
+        };
+        let mut groups = Vec::<(ProjectionKey, Vec<SelectBlock>)>::new();
+        let mut result = Vec::new();
+        for mut row in arms {
+            let Some((alias, name)) = projected(&row) else {
+                if authorization
+                    && let [scan] = row.from.as_slice()
+                    && matches!(scan.source, Source::Table(_))
+                    && let Some(value) = row
+                        .projection
+                        .iter()
+                        .find(|(_, name)| *name == column)
+                        .map(|(value, _)| value)
+                    && value.is_constant()
+                {
+                    let alias = scan.alias.clone();
+                    let source = scan.source.clone();
+                    if let Some((_, members)) = groups.iter_mut().find(|(key, rows)| {
+                        key.source == source
+                            && key.name.is_empty()
+                            && rows[0].projection == row.projection
+                    }) {
+                        row.redirect(&alias, &members[0].from[0].alias, &self.arena);
+                        row.from[0].alias.clone_from(&members[0].from[0].alias);
+                        members.push(row);
+                    } else {
+                        groups.push((
+                            ProjectionKey {
+                                source,
+                                name: String::new(),
+                                lookup: None,
+                            },
+                            vec![row],
+                        ));
+                    }
+                    continue;
+                }
+                result.push(row);
+                continue;
+            };
+            let Some(scan) = row.from.iter().find(|j| j.alias == alias) else {
+                result.push(row);
+                continue;
+            };
+            let source = scan.source.clone();
+            let physical = matches!(source, Source::Table(_)) && row.from[0].alias == alias;
+            let reused = matches!(source, Source::Derived(id) if self.mapped_sources.contains(&id) && matches!(self.arena.relation(id), Query::Union { .. }));
+            if !physical && !reused {
+                result.push(row);
+                continue;
+            }
+            for join in &mut row.from {
+                row.tests.append(&mut join.on);
+            }
+            let lookup = row
+                .tests
+                .iter()
+                .find_map(|test| lookup(test, &alias, &self.arena));
+            if physical && lookup.is_none() && row.from.len() > 1 {
+                result.push(row);
+                continue;
+            }
+            let key = ProjectionKey {
+                source,
+                name,
+                lookup: if physical { lookup } else { None },
+            };
+            if let Some((_, members)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                members.push(row);
+            } else {
+                groups.push((key, vec![row]));
+            }
+        }
+        for (key, mut members) in groups {
+            let physical = matches!(key.source, Source::Table(_));
+            if key.name.is_empty() && members.len() > 1 {
+                let mut common = SelectBlock {
+                    projection: members[0].projection.clone(),
+                    ..Default::default()
+                };
+                existence(&mut common, members, &self.arena);
+                result.push(common);
+                continue;
+            }
+            if physical {
+                members = merge_probes(members, &self.arena, true);
+            }
+            if members.len() == 1
+                || (physical && key.lookup.is_none())
+                || (!authorization && physical)
+            {
+                result.extend(members);
+                continue;
+            }
+            let name = projected(&members[0]).unwrap().0;
+            let mut common = SelectBlock {
+                projection: members[0].projection.clone(),
+                ..Default::default()
+            };
+            common.join(key.source, name.clone());
+            for row in &mut members {
+                let local = projected(row).unwrap().0;
+                row.from.retain(|j| j.alias != local);
+                row.redirect(&local, &name, &self.arena);
+            }
+            for test in &members[0].tests {
+                if lookup(test, &name, &self.arena).is_some()
+                    && members.iter().all(|row| row.tests.contains(test))
+                {
+                    common.test(test.clone());
+                }
+            }
+            for row in &mut members {
+                row.tests.retain(|test| !common.tests.contains(test));
+                row.projection.clear();
+                row.project(Expr::Integer(1), "");
+            }
+            let unconditional = members
+                .iter()
+                .any(|row| row.from.is_empty() && row.tests.is_empty());
+            let recursive = members.iter().any(|row| {
+                row.from.iter().any(
+                    |j| matches!(&j.source, Source::Table(t) if t.starts_with("verdict_walk_")),
+                )
+            });
+            if unconditional && !recursive {
+                result.push(common);
+                continue;
+            }
+            if unconditional {
+                common.test(Expr::Or(
+                    self.arena.expressions(
+                        members
+                            .into_iter()
+                            .map(|row| self.membership(row))
+                            .collect(),
+                    ),
+                ));
+            } else {
+                existence(&mut common, members, &self.arena);
+            }
+            common.distinct = !authorization;
+            result.push(common);
+        }
+        result
+    }
+
     /// Repeatedly following a strict closure reaches the same fixed point
     /// as following its base edges when only one output position moves.
     fn contract_step(&self, rule: &Clause) -> Option<Clause> {
@@ -1009,7 +1364,10 @@ impl Planner<'_> {
             || link.relation == rule.head.relation
             || new == old
             || !rule.equalities.is_empty()
-            || !rule.literal_filters.is_empty()
+            || rule
+                .literal_filters
+                .iter()
+                .any(|(term, _)| term == new || term == old)
             || rule.tests.iter().any(|test| match test {
                 Test::Not(_) => true,
                 Test::Compare(a, _, b) => [a, b].iter().any(|&t| t == new || t == old),
@@ -1157,6 +1515,15 @@ impl Planner<'_> {
         {
             return Ok(None);
         }
+        let native = if layout.uuid[step.moving] && !matches!(key.value, Expr::Native(..)) {
+            Slot::typed(
+                key.ty(),
+                Expr::Native(self.arena.expr(key.value.clone()), "uuid".into()),
+            )
+        } else {
+            key.clone()
+        };
+        let key = &native;
         let mut seed = SelectBlock::default();
         let value =
             if layout.pg && !layout.uuid[step.moving] && !matches!(key.ty(), "int" | "boolean") {
@@ -1190,24 +1557,24 @@ impl Planner<'_> {
         if layout.pg && matches!(key.value, Expr::Native(..)) && !matches!(next, Expr::Native(..)) {
             next = Expr::Native(self.arena.expr(next), "uuid".into());
         }
+        if !step.rule.literal_filters.is_empty() {
+            let mut env = Env::new();
+            for (term, bound) in step.rule.head.terms.iter().zip(demand) {
+                if let (Term::Var(name), Some(bound)) = (term, bound) {
+                    env.insert(name.clone(), bound.clone());
+                }
+            }
+            self.conditions(&step.rule, &mut hop, &mut env)?;
+        }
         hop.project(next, "node");
         self.ctes.push(CTE {
             name: name.into(),
             columns: vec!["node".into()],
-            body: self.arena.query(if layout.pg {
-                recursive_body(
-                    vec![Query::Select(seed), Query::Select(hop)],
-                    name,
-                    true,
-                    &self.arena,
-                )
-            } else {
-                compound(
-                    vec![Query::Select(seed), Query::Select(hop)],
-                    false,
-                    &self.arena,
-                )
-            }),
+            body: self.arena.query(compound(
+                vec![Query::Select(seed), Query::Select(hop)],
+                false,
+                &self.arena,
+            )),
         });
         let mut grants = SelectBlock::default();
         let alias = self.alias();
@@ -1239,7 +1606,7 @@ impl Planner<'_> {
         ));
         slots[step.moving] = key.clone();
         layout.project(&mut grants, &slots, &self.arena);
-        grants.distinct = true;
+        grants.distinct = !self.bound_query();
         Ok(Some(self.arena.add(Tree::Scan(
             Source::Derived(self.arena.query(Query::Select(grants))),
             layout.clone(),
@@ -1307,7 +1674,12 @@ impl Planner<'_> {
             .inline
             .then(|| Expr::Premises(self.arena.expr(Expr::col(&alias, "premises"))));
         if let Source::Derived(query) = &source {
-            if let Query::Select(branch) = self.arena.relation(*query) {
+            if let Query::Select(mut branch) = self.arena.relation(*query) {
+                if self.program.database.is_some() && self.request.mode != Mode::Proof {
+                    for join in &mut branch.from {
+                        branch.tests.append(&mut join.on);
+                    }
+                }
                 if layout.walk.is_none()
                     && !branch.tests.contains(&Expr::False)
                     && !branch.distinct
@@ -1358,6 +1730,45 @@ impl Planner<'_> {
         block: &mut SelectBlock,
         env: &mut Env,
     ) -> Result<Option<Expr>, String> {
+        let input = self.atom_input(atom)?;
+        self.bind_atom(atom, input, block, env)
+    }
+
+    /// A bound query tests the seeds and one step from the invariant walk.
+    fn bound_walk(&mut self, id: &Relation, args: &Demand) -> Result<Node, String> {
+        let def = &self.program.definitions[id];
+        if let Some(step) = def.linear_step() {
+            let mut demand = args.clone();
+            demand[step.moving] = None;
+            self.demands.insert(id.clone(), demand);
+        }
+        let walk = self.input(id)?;
+        let (_, layout) = self.arena.scan(walk);
+        let mut branches = Vec::new();
+        for clause in &def.clauses {
+            for (block, slots, children) in self.lower(clause, args)? {
+                let row = self.finish(id, &layout, block, slots, args, children);
+                branches.push(Query::Select(row));
+            }
+        }
+        let union = compound(branches, true, &self.arena);
+        Ok(self
+            .arena
+            .add(Tree::Scan(Source::Derived(self.arena.query(union)), layout)))
+    }
+
+    fn call_demand(&mut self, atom: &Atom, env: &Env) -> Result<Demand, String> {
+        atom.terms
+            .iter()
+            .map(|term| match term {
+                Term::Wildcard => Ok(None),
+                Term::Var(name) if !env.contains_key(name) => Ok(None),
+                _ => self.term(term, env).map(Some),
+            })
+            .collect()
+    }
+
+    fn atom_input(&mut self, atom: &Atom) -> Result<Node, String> {
         let specialize = self.program.definitions[&atom.relation]
             .clauses
             .iter()
@@ -1401,6 +1812,16 @@ impl Planner<'_> {
         } else {
             self.input(&atom.relation)?
         };
+        Ok(input)
+    }
+
+    pub(super) fn bind_atom(
+        &mut self,
+        atom: &Atom,
+        input: Node,
+        block: &mut SelectBlock,
+        env: &mut Env,
+    ) -> Result<Option<Expr>, String> {
         let (slots, premises, _) = self.scan(input, block);
         for (i, term) in atom.terms.iter().enumerate() {
             let slot = &slots[i];
@@ -1428,16 +1849,22 @@ impl Planner<'_> {
         Ok(premises)
     }
     /// Bind fixed inputs first, then grow the row from the best available premise.
-    pub(super) fn lower(&mut self, clause: &Clause, demand: &Demand) -> Result<Arm, String> {
+    pub(super) fn lower(&mut self, clause: &Clause, demand: &Demand) -> Result<Vec<Arm>, String> {
         let mut block = SelectBlock::default();
         let mut env = Env::new();
-        let decision = self.request.mode == Mode::Check && !clause.recursive;
+        let mapped = self.program.database.is_some() && self.request.mode != Mode::Proof;
+        let decision = (if mapped {
+            self.request.predicate == "authorize"
+        } else {
+            self.request.mode == Mode::Check
+        }) && !clause.recursive;
+        let expand = mapped && !clause.recursive;
         for (i, term) in clause.head.terms.iter().enumerate() {
-            if !decision && !clause.unbound.contains(&i) {
+            if !decision && !expand && !clause.unbound.contains(&i) {
                 continue;
             }
             if let (Term::Var(name), Some(slot)) = (term, &demand[i]) {
-                if slot.value != Expr::Null && slot.actions.is_none() {
+                if slot.value != Expr::Null && (mapped || slot.actions.is_none()) {
                     if let Some(previous) = env.insert(name.clone(), slot.clone()) {
                         block.test(previous.eq(slot, &self.arena));
                     }
@@ -1451,9 +1878,11 @@ impl Planner<'_> {
             children.push(Expr::Null);
         }
         let mut pending = clause.joins.iter().collect::<Vec<_>>();
-        while !pending.is_empty() {
+        let mut bindings = vec![(block, env)];
+        while !pending.is_empty() && !bindings.is_empty() {
+            let env = &bindings[0].1;
             let mut best = 0;
-            if decision && clause.joins.len() > 1 {
+            if (decision || mapped) && clause.joins.len() > 1 {
                 let mut score = 0;
                 for (i, atom) in pending.iter().enumerate() {
                     let def = &self.program.definitions[&atom.relation];
@@ -1471,10 +1900,10 @@ impl Planner<'_> {
                             _ => false,
                         })
                         .count();
-                    let rank = if def.clauses.len() > 1 && !recursive {
+                    let rank = if decision && def.clauses.len() > 1 && !recursive {
                         usize::from(!facts)
                     } else {
-                        known + 2 + if facts { 10 } else { 0 }
+                        known + usize::from(decision) * 2 + if facts { 10 } else { 0 }
                     };
                     if rank > score {
                         best = i;
@@ -1482,29 +1911,142 @@ impl Planner<'_> {
                     }
                 }
             }
-            let atom = pending.remove(best);
-            if self.request.mode != Mode::Proof
-                && !clause.recursive
-                && self.guard(atom, &mut block, &env)?
-            {
-                continue;
-            }
-            children.extend(self.join_atom(atom, &mut block, &mut env)?);
-        }
-        self.conditions(clause, &mut block, &mut env)?;
-        let mut slots = vec![];
-        for (i, term) in clause.head.terms.iter().enumerate() {
-            let slot = if clause.unbound.contains(&i) {
-                demand[i]
-                    .clone()
-                    .unwrap_or_else(|| Slot::typed(&clause.head.types[i], Expr::Null))
+            let atom = if mapped {
+                pending.swap_remove(best)
             } else {
-                self.term(term, &env)?
+                pending.remove(best)
             };
-            block.test(slot.restrict(&clause.head.types[i], self.profile, &self.arena));
-            slots.push(slot);
+            let mut next = Vec::new();
+            for (mut block, mut env) in bindings {
+                if self.request.mode != Mode::Proof
+                    && !clause.recursive
+                    && (!mapped || decision)
+                    && self.guard(atom, &mut block, &env)?
+                {
+                    next.push((block, env));
+                    continue;
+                }
+                let def = &self.program.definitions[&atom.relation];
+                if expand
+                    && def.clauses.is_empty()
+                    && !def.declared
+                    && !def.context
+                    && def.mappings.is_empty()
+                {
+                    continue;
+                }
+                let input = if expand
+                    && !decision
+                    && self
+                        .request
+                        .args
+                        .iter()
+                        .all(|a| matches!(a, Argument::Bound(_)))
+                    && def.clauses.iter().any(|r| r.recursive)
+                    && atom
+                        .terms
+                        .iter()
+                        .all(|t| t.variable().is_none_or(|name| env.contains_key(name)))
+                {
+                    let args = self.call_demand(atom, &env)?;
+                    if args.iter().flatten().any(|s| {
+                        self.arena
+                            .column(self.arena.expr(s.value.clone()))
+                            .is_some()
+                    }) {
+                        self.atom_input(atom)?
+                    } else if self.reverse_target(def, &args).is_some()
+                        || def
+                            .linear_step()
+                            .is_some_and(|step| def.strict_closure(&step))
+                    {
+                        self.demands.insert(atom.relation.clone(), args);
+                        self.input(&atom.relation)?
+                    } else {
+                        self.bound_walk(&atom.relation, &args)?
+                    }
+                } else if expand
+                    && !def.clauses.iter().any(|r| r.recursive)
+                    && (!def.clauses.is_empty() || (def.mappings.len() == 1 && !def.context))
+                {
+                    let args = self.call_demand(atom, &env)?;
+                    self.relation(&atom.relation, args, Some(atom))?
+                } else {
+                    self.atom_input(atom)?
+                };
+                let (source, layout) = self.arena.scan(input);
+                if expand
+                    && let Source::Derived(query) = source
+                    && let Query::Union { arms, .. } = self.arena.relation(query)
+                    && !self.program.definitions[&atom.relation].clauses.is_empty()
+                {
+                    for arm in arms {
+                        let mut branch = block.clone();
+                        let mut vars = env.clone();
+                        let scan = self
+                            .arena
+                            .add(Tree::Scan(Source::Derived(arm), layout.clone()));
+                        self.bind_atom(atom, scan, &mut branch, &mut vars)?;
+                        if !branch.tests.contains(&Expr::False) {
+                            next.push((branch, vars));
+                        }
+                    }
+                } else {
+                    children.extend(self.bind_atom(atom, input, &mut block, &mut env)?);
+                    next.push((block, env));
+                }
+            }
+            bindings = next;
         }
-        Ok((block, slots, children))
+        let mut rows = Vec::new();
+        for (mut block, mut env) in bindings {
+            self.conditions(clause, &mut block, &mut env)?;
+            let mut slots = vec![];
+            for (i, term) in clause.head.terms.iter().enumerate() {
+                let slot = if clause.unbound.contains(&i) {
+                    demand[i]
+                        .clone()
+                        .unwrap_or_else(|| Slot::typed(&clause.head.types[i], Expr::Null))
+                } else {
+                    self.term(term, &env)?
+                };
+                block.test(slot.restrict(&clause.head.types[i], self.profile, &self.arena));
+                slots.push(slot);
+            }
+            if mapped {
+                for (slot, bound) in slots.iter().zip(demand) {
+                    if let Some(bound) = bound
+                        && bound.value != Expr::Null
+                        && slot.value != Expr::Null
+                    {
+                        block.test(slot.eq(bound, &self.arena));
+                    }
+                }
+                if block.tests.contains(&Expr::False) {
+                    continue;
+                }
+            }
+            rows.push((block, slots, children.clone()));
+        }
+        if decision
+            && rows.len() > 1
+            && demand
+                .iter()
+                .all(|s| s.as_ref().is_some_and(|s| s.value != Expr::Null))
+        {
+            let mut common = SelectBlock::default();
+            existence(
+                &mut common,
+                rows.into_iter().map(|row| row.0).collect(),
+                &self.arena,
+            );
+            return Ok(vec![(
+                common,
+                demand.iter().flatten().cloned().collect(),
+                vec![],
+            )]);
+        }
+        Ok(rows)
     }
     /// Apply rule bindings and guards to an environment supplied by the joins.
     pub(super) fn conditions(
@@ -1611,6 +2153,9 @@ impl Planner<'_> {
     /// Distribute a bounded positive union under EXISTS; anti-joins remain
     /// whole probes so a match in any denied arm still overrides every grant.
     pub(super) fn membership(&self, block: SelectBlock) -> Expr {
+        if block.from.is_empty() && block.tests.is_empty() {
+            return Expr::True;
+        }
         if block.from.is_empty() && block.tests.len() == 1 {
             return block.tests.into_iter().next().unwrap();
         }
@@ -1622,23 +2167,35 @@ impl Planner<'_> {
             ..
         }) = block.from.first()
         {
-            if let Query::Union { all: true, arms } = self.arena.relation(*query) {
-                if arms.len() <= self.profile.max_storage_variants {
-                    return Expr::Or(
-                        self.arena.expressions(
-                            arms.iter()
-                                .map(|q| {
-                                    let mut arm = block.clone();
-                                    arm.from[0].source = Source::Derived(*q);
-                                    Expr::Exists(self.arena.query(Query::Select(arm)))
-                                })
-                                .collect(),
-                        ),
-                    );
-                }
+            if !self.mapped_sources.contains(query)
+                && let Query::Union { all: true, arms } = self.arena.relation(*query)
+                && arms.len() <= self.profile.max_storage_variants
+            {
+                return Expr::Or(
+                    self.arena.expressions(
+                        arms.iter()
+                            .map(|q| {
+                                let mut arm = block.clone();
+                                arm.from[0].source = Source::Derived(*q);
+                                Expr::Exists(self.arena.query(Query::Select(arm)))
+                            })
+                            .collect(),
+                    ),
+                );
             }
         }
         Expr::Exists(self.arena.query(Query::Select(block)))
+    }
+
+    /// A fully bound general query yields an empty tuple on success.
+    fn bound_query(&self) -> bool {
+        self.request.mode != Mode::Proof
+            && self.request.predicate != "authorize"
+            && self
+                .request
+                .args
+                .iter()
+                .all(|arg| matches!(arg, Argument::Bound(_)))
     }
 
     pub(super) fn root(
@@ -1648,6 +2205,120 @@ impl Planner<'_> {
         args: &Demand,
     ) -> Result<(Query, Vec<String>), String> {
         let input = self.input(id)?;
+        let (source, layout) = self.arena.scan(input);
+        if self.bound_query() && self.request.mode == Mode::Bindings {
+            let (Query::Select(probe), columns) = self.root_branch(id, deny, args, input, false)?
+            else {
+                unreachable!()
+            };
+            let mut result = SelectBlock::default();
+            result.project(Expr::Integer(1), "v0");
+            result.test(self.membership(probe));
+            return Ok((Query::Select(result), columns));
+        }
+        if self.program.database.is_some()
+            && self.request.mode != Mode::Proof
+            && let Source::Derived(query) = source
+            && let Query::Union { arms, .. } = self.arena.relation(query)
+        {
+            let mut branches = Vec::new();
+            let mut columns = Vec::new();
+            for arm in arms {
+                let scan = self
+                    .arena
+                    .add(Tree::Scan(Source::Derived(arm), layout.clone()));
+                let (branch, types) = self.root_branch(id, None, args, scan, true)?;
+                columns = types;
+                branches.push(branch);
+            }
+            if self.request.mode == Mode::Check && self.request.predicate != "authorize" {
+                let mut block = SelectBlock::default();
+                block.project(
+                    Expr::Exists(self.arena.query(compound(branches, false, &self.arena))),
+                    "",
+                );
+                return Ok((Query::Select(block), columns));
+            }
+            if self.request.mode == Mode::Check {
+                let mut block = SelectBlock::default();
+                let tests = branches
+                    .into_iter()
+                    .map(|q| match q {
+                        Query::Select(row) => row.projection[0].0.clone(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                block.test(Expr::Or(self.arena.expressions(tests)));
+                if let Some(deny) = deny {
+                    let slots = args
+                        .iter()
+                        .map(|arg| arg.clone().unwrap_or_else(|| Slot::typed("", Expr::Null)))
+                        .collect::<Vec<_>>();
+                    self.deny(&mut block, deny, &slots)?;
+                }
+                block.project(Expr::Integer(1), "");
+                let mut result = SelectBlock::default();
+                result.project(self.membership(block), "");
+                return Ok((Query::Select(result), columns));
+            }
+            let body = compound(branches, false, &self.arena);
+            if let Some(deny) = deny {
+                let mut block = SelectBlock::default();
+                let alias = self.alias();
+                block.join(Source::Derived(self.arena.query(body)), alias.clone());
+                let mut slots = layout.slots(&alias, &self.arena);
+                for (slot, arg) in slots.iter_mut().zip(args) {
+                    if let Some(arg) = arg {
+                        *slot = arg.clone();
+                    }
+                }
+                self.deny(&mut block, deny, &slots)?;
+                block.project(slots[2].value.clone(), "t2");
+                block.distinct = true;
+                return Ok((Query::Select(block), columns));
+            }
+            return Ok((body, columns));
+        }
+        self.root_branch(id, deny, args, input, false)
+    }
+
+    fn deny(
+        &mut self,
+        block: &mut SelectBlock,
+        deny: &Relation,
+        slots: &[Slot],
+    ) -> Result<(), String> {
+        self.denial = true;
+        let input = self.input(deny)?;
+        self.denial = false;
+        let alias = self.alias();
+        let mut anti = SelectBlock::default();
+        let (source, layout) = self.arena.scan(input);
+        anti.join(source, alias.clone());
+        for (i, slot) in layout.slots(&alias, &self.arena).iter().enumerate() {
+            let test = slot.eq(&slots[i], &self.arena);
+            anti.test(Expr::Or(self.arena.expressions(vec![
+                Expr::IsNull(self.arena.expr(slot.value.clone())),
+                test,
+            ])));
+        }
+        if self.program.database.is_some() && self.request.mode == Mode::Bindings {
+            anti.project(Expr::Integer(1), "");
+            block.test(Expr::Exists(self.arena.query(Query::Select(anti))).negate(&self.arena));
+        } else {
+            self.exclude(block, anti);
+        }
+        Ok(())
+    }
+
+    fn root_branch(
+        &mut self,
+        id: &Relation,
+        deny: Option<&Relation>,
+        args: &Demand,
+        input: Node,
+        compound_arm: bool,
+    ) -> Result<(Query, Vec<String>), String> {
         let mut block = SelectBlock::default();
         let (slots, premises, walk) = self.scan(input, &mut block);
         let mut columns = vec![];
@@ -1729,21 +2400,7 @@ impl Planner<'_> {
             block.test(a.eq(b, &self.arena));
         }
         if let Some(deny) = deny {
-            self.denial = true;
-            let input = self.input(deny)?;
-            self.denial = false;
-            let alias = self.alias();
-            let mut anti = SelectBlock::default();
-            let (source, layout) = self.arena.scan(input);
-            anti.join(source, alias.clone());
-            for (i, slot) in layout.slots(&alias, &self.arena).iter().enumerate() {
-                let test = slot.eq(&slots[i], &self.arena);
-                anti.test(Expr::Or(self.arena.expressions(vec![
-                    Expr::IsNull(self.arena.expr(slot.value.clone())),
-                    test,
-                ])));
-            }
-            self.exclude(&mut block, anti);
+            self.deny(&mut block, deny, &slots)?;
         }
         if let Some(premises) = premises {
             block.project(Expr::Null, "vertex");
@@ -1758,6 +2415,7 @@ impl Planner<'_> {
             block.project(Expr::Integer(1), "");
         }
         match self.request.mode {
+            Mode::Check if compound_arm && self.request.predicate != "authorize" => {}
             Mode::Check => {
                 let membership = self.membership(block);
                 return Ok((
@@ -1782,10 +2440,119 @@ impl Planner<'_> {
     }
 }
 
+#[derive(PartialEq)]
+struct ProjectionKey {
+    source: Source,
+    name: String,
+    lookup: Option<(String, Node)>,
+}
+
+/// Identify a parameter lookup independently of the generated scan alias.
+fn lookup(test: &Expr, alias: &str, arena: &Arena) -> Option<(String, Node)> {
+    let Expr::Compare(left, Comparison::Eq, right) = test else {
+        return None;
+    };
+    let (owner, column) = arena.column(*left)?;
+    if owner != alias {
+        return None;
+    }
+    let mut value = arena.scalar(*right);
+    while let Expr::Native(inner, _) | Expr::Collate(inner) = value {
+        value = arena.scalar(inner);
+    }
+    matches!(value, Expr::Bind(_) | Expr::TypedBind(..)).then_some((column, *right))
+}
+
+/// Match sibling probes after renaming only their local table alias.
+/// Correlated columns, casts and every other predicate must agree.
+fn merge_probes(rows: Vec<SelectBlock>, arena: &Arena, projected: bool) -> Vec<SelectBlock> {
+    let mut pending = rows.into_iter().map(Some).collect::<Vec<_>>();
+    let mut result = Vec::new();
+    for i in 0..pending.len() {
+        let Some(mut row) = pending[i].take() else {
+            continue;
+        };
+        let [scan] = row.from.as_slice() else {
+            result.push(row);
+            continue;
+        };
+        if !matches!(scan.source, Source::Table(_)) || !scan.on.is_empty() {
+            result.push(row);
+            continue;
+        }
+        let mut difference = None;
+        let mut values = Vec::new();
+        for candidate in &mut pending[i + 1..] {
+            let Some(other) = candidate else { continue };
+            let [other_scan] = other.from.as_slice() else {
+                continue;
+            };
+            if scan.source != other_scan.source
+                || !other_scan.on.is_empty()
+                || row.tests.len() != other.tests.len()
+            {
+                continue;
+            }
+            let mut normalized = other.clone();
+            normalized.redirect(&other_scan.alias, &scan.alias, arena);
+            if projected && row.projection != normalized.projection {
+                continue;
+            }
+            let mut changes = row
+                .tests
+                .iter()
+                .zip(&normalized.tests)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b);
+            let Some((
+                slot,
+                (
+                    Expr::Compare(col, Comparison::Eq, first),
+                    Expr::Compare(other_col, Comparison::Eq, next),
+                ),
+            )) = changes.next()
+            else {
+                continue;
+            };
+            if changes.next().is_some()
+                || col != other_col
+                || difference.is_some_and(|d| d != slot)
+                || !arena
+                    .column(*col)
+                    .is_some_and(|(alias, _)| alias == scan.alias)
+                || !matches!(
+                    arena.scalar(*first),
+                    Expr::Text(_) | Expr::Boolean(_) | Expr::Integer(_)
+                )
+                || std::mem::discriminant(&arena.scalar(*first))
+                    != std::mem::discriminant(&arena.scalar(*next))
+            {
+                continue;
+            }
+            if values.is_empty() {
+                values.push(*first);
+            }
+            if !values.contains(next) {
+                values.push(*next);
+            }
+            difference = Some(slot);
+            *candidate = None;
+        }
+        if let Some(slot) = difference
+            && let Expr::Compare(col, _, _) = row.tests[slot]
+        {
+            row.tests[slot] = Expr::In(col, values);
+            row.distinct |= projected;
+        }
+        result.push(row);
+    }
+    result
+}
+
 /// Factor a bound decision before rendering. Only identical scans and
 /// predicates can move outside the disjunction. Each residual branch
 /// retains its own local aliases, including correlated references.
-fn existence(common: &mut SelectBlock, mut rows: Vec<SelectBlock>, arena: &Arena) {
+fn existence(common: &mut SelectBlock, rows: Vec<SelectBlock>, arena: &Arena) {
     let first = &rows[0];
     common.from.extend(
         first
@@ -1801,24 +2568,120 @@ fn existence(common: &mut SelectBlock, mut rows: Vec<SelectBlock>, arena: &Arena
             .filter(|test| rows.iter().all(|row| row.tests.contains(test)))
             .cloned(),
     );
-    let mut alternatives = Vec::new();
-    for row in &mut rows {
+    let mut groups: Vec<(Option<Expr>, Vec<SelectBlock>)> = Vec::new();
+    let mut residual = rows;
+    for row in &mut residual {
         row.from.retain(|scan| !common.from.contains(scan));
         row.tests.retain(|test| !common.tests.contains(test));
-        let condition = if !row.from.is_empty() {
-            row.projection.clear();
-            row.project(Expr::Integer(1), "");
-            Expr::Exists(arena.query(Query::Select(std::mem::take(row))))
-        } else if row.tests.is_empty() {
-            Expr::True
-        } else if row.tests.len() == 1 {
-            row.tests.pop().unwrap()
-        } else {
-            Expr::And(arena.expressions(std::mem::take(&mut row.tests)))
+    }
+    let probe = |expr: &Expr| {
+        let Expr::Not(id) = expr else { return None };
+        let Expr::Exists(query) = arena.scalar(*id) else {
+            return None;
         };
-        if !alternatives.contains(&condition) {
-            alternatives.push(condition);
+        let Query::Select(mut row) = arena.relation(query) else {
+            return None;
+        };
+        if row.from.len() != 1 {
+            return None;
         }
+        let name = row.from[0].alias.clone();
+        row.from[0].alias.clear();
+        row.redirect(&name, "", arena);
+        Some(row)
+    };
+    let mut negatives = Vec::<(SelectBlock, usize)>::new();
+    for row in &residual {
+        for test in &row.tests {
+            if let Some(probe) = probe(test) {
+                if let Some((_, count)) = negatives.iter_mut().find(|(key, _)| *key == probe) {
+                    *count += 1;
+                } else {
+                    negatives.push((probe, 1));
+                }
+            }
+        }
+    }
+    let mut guards = Vec::<(SelectBlock, Expr)>::new();
+    for mut row in merge_probes(residual, arena, false) {
+        let mut shared = Vec::new();
+        row.tests.retain(|test| {
+            let Some(key) = probe(test) else { return true };
+            if !negatives
+                .iter()
+                .any(|(other, count)| *count > 1 && *other == key)
+            {
+                return true;
+            }
+            let guard = if let Some((_, guard)) = guards.iter().find(|(other, _)| *other == key) {
+                guard.clone()
+            } else {
+                guards.push((key, test.clone()));
+                test.clone()
+            };
+            if !shared.contains(&guard) {
+                shared.push(guard);
+            }
+            false
+        });
+        let guard = match shared.len() {
+            0 => row
+                .tests
+                .iter()
+                .rposition(|test| {
+                    matches!(test, Expr::Exists(_))
+                        || (row.from.is_empty() && matches!(test, Expr::Or(_)))
+                })
+                .map(|i| row.tests.remove(i)),
+            1 => shared.pop(),
+            _ => Some(Expr::And(arena.expressions(shared))),
+        };
+        if let Some((_, group)) = groups.iter_mut().find(|(key, _)| *key == guard) {
+            group.push(row);
+        } else {
+            groups.push((guard, vec![row]));
+        }
+    }
+    let mut alternatives = Vec::new();
+    for (guard, mut rows) in groups {
+        let mut terms = Vec::new();
+        rows = merge_probes(rows, arena, false);
+        let recursive = rows.iter().any(|row| {
+            row.from
+                .iter()
+                .any(|j| matches!(&j.source, Source::Table(t) if t.starts_with("verdict_walk_")))
+        });
+        for row in &mut rows {
+            let condition = if !row.from.is_empty() {
+                row.projection.clear();
+                row.project(Expr::Integer(1), "");
+                Expr::Exists(arena.query(Query::Select(std::mem::take(row))))
+            } else if row.tests.is_empty() {
+                Expr::True
+            } else if row.tests.len() == 1 {
+                row.tests.pop().unwrap()
+            } else {
+                Expr::And(arena.expressions(std::mem::take(&mut row.tests)))
+            };
+            if !terms.contains(&condition) {
+                terms.push(condition);
+            }
+        }
+        let condition = if terms.contains(&Expr::True) && !recursive {
+            Expr::True
+        } else if terms.len() == 1 {
+            terms.pop().unwrap()
+        } else {
+            Expr::Or(arena.expressions(terms))
+        };
+        alternatives.push(match guard {
+            None => condition,
+            Some(guard) if condition == Expr::True => guard,
+            Some(guard) => Expr::And(arena.expressions(vec![guard, condition])),
+        });
+    }
+    if alternatives.contains(&Expr::True) {
+        return;
     }
     if alternatives.len() == 1 {
         common.test(alternatives.pop().unwrap());
