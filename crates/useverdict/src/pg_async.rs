@@ -112,64 +112,83 @@ async fn execute_tokio(
     stmt: &Statement,
 ) -> Result<Rows, String> {
     use tokio_postgres::types::{ToSql, Type};
+    let prepared = if stmt
+        .params
+        .iter()
+        .any(|v| matches!(v,Value::Array(items) if items.is_empty()))
+    {
+        Some(db.prepare(&stmt.sql).await.map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let args = stmt
         .params
         .iter()
-        .map(|v| -> Result<Box<dyn ToSql + Sync + Send>, String> {
-            Ok(match v {
-                Value::Int64(n) => Box::new(*n),
-                Value::Boolean(b) => Box::new(*b),
-                Value::String(s) => Box::new(s.clone()),
-                Value::Array(items) => match items.first() {
-                    Some(Value::Int64(_)) => Box::new(
-                        items
-                            .iter()
-                            .map(|v| {
-                                if let Value::Int64(n) = v {
-                                    Ok(*n)
-                                } else {
-                                    Err("Mixed array")
-                                }
-                            })
-                            .collect::<Result<Vec<_>, _>>()?,
-                    ),
-                    Some(Value::String(_)) => Box::new(
-                        items
-                            .iter()
-                            .map(|v| {
-                                if let Value::String(s) = v {
-                                    Ok(s.clone())
-                                } else {
-                                    Err("Mixed array")
-                                }
-                            })
-                            .collect::<Result<Vec<_>, _>>()?,
-                    ),
-                    Some(Value::Boolean(_)) => Box::new(
-                        items
-                            .iter()
-                            .map(|v| {
-                                if let Value::Boolean(b) = v {
-                                    Ok(*b)
-                                } else {
-                                    Err("Mixed array")
-                                }
-                            })
-                            .collect::<Result<Vec<_>, _>>()?,
-                    ),
-                    _ => return Err("Invalid array".into()),
-                },
-            })
-        })
+        .enumerate()
+        .map(
+            |(index, v)| -> Result<Box<dyn ToSql + Sync + Send>, String> {
+                Ok(match v {
+                    Value::Int64(n) => Box::new(*n),
+                    Value::Boolean(b) => Box::new(*b),
+                    Value::String(s) => Box::new(s.clone()),
+                    Value::Array(items) => match items.first() {
+                        Some(Value::Int64(_)) => Box::new(
+                            items
+                                .iter()
+                                .map(|v| {
+                                    if let Value::Int64(n) = v {
+                                        Ok(*n)
+                                    } else {
+                                        Err("Mixed array")
+                                    }
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        ),
+                        Some(Value::String(_)) => Box::new(
+                            items
+                                .iter()
+                                .map(|v| {
+                                    if let Value::String(s) = v {
+                                        Ok(s.clone())
+                                    } else {
+                                        Err("Mixed array")
+                                    }
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        ),
+                        Some(Value::Boolean(_)) => Box::new(
+                            items
+                                .iter()
+                                .map(|v| {
+                                    if let Value::Boolean(b) = v {
+                                        Ok(*b)
+                                    } else {
+                                        Err("Mixed array")
+                                    }
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        ),
+                        None => match prepared.as_ref().and_then(|s| s.params().get(index)) {
+                            Some(&Type::INT8_ARRAY) => Box::new(Vec::<i64>::new()),
+                            Some(&Type::BOOL_ARRAY) => Box::new(Vec::<bool>::new()),
+                            Some(&Type::TEXT_ARRAY) => Box::new(Vec::<String>::new()),
+                            _ => return Err("Invalid array type".into()),
+                        },
+                        _ => return Err("Invalid array".into()),
+                    },
+                })
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
     let refs = args
         .iter()
         .map(|v| v.as_ref() as &(dyn ToSql + Sync))
         .collect::<Vec<_>>();
-    let rows = db
-        .query(&stmt.sql, &refs)
-        .await
-        .map_err(|e| e.to_string())?;
+    let rows = match &prepared {
+        Some(statement) => db.query(statement, &refs).await,
+        None => db.query(&stmt.sql, &refs).await,
+    }
+    .map_err(|e| e.to_string())?;
     rows.iter()
         .map(|r| {
             r.columns()

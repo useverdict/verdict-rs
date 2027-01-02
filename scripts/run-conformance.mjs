@@ -73,7 +73,7 @@ function workerArg(name, flags) {
   return name + '="$CONFORMANCE_WORKER_BIN" ' + flags;
 }
 
-// The CLI counts every ok response as a pass, even when rejected is false.
+// Check the expected outcome for each mutation, including valid mixed connectives.
 async function runNegative() {
   suiteStarted = performance.now();
   const client = createNegativeWorker({
@@ -92,7 +92,7 @@ async function runNegative() {
         assert.equal(request.mutation, mutations.get(seed), seed);
       }
       const response = await client.evaluate(request, 5000);
-      counts[recordNegative(seed, negativeScore(response))]++;
+      counts[recordNegative(seed, negativeScore(response, request.mutation))]++;
     }
     recordTarget('negative', 'rust-negative', seeds.size, {
       ...counts, signatures: {},

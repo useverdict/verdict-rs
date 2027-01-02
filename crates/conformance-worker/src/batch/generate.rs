@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::BTreeSet;
-use useverdict::{Term, clause::Program};
+use useverdict::{GroundTerm, Term, clause::Program};
 
 /// Generate a typed SDK and a dispatch function for the wire shapes in this
 /// bundle. The compiled functions read every binding from the input frame.
@@ -282,6 +282,10 @@ fn proof(program: &Program, request: &Value, op: &Value) -> Result<String, Strin
     let params=plan.origins.into_iter().map(|origin|match origin{
             Origin::Argument(i)=>Ok(format!(r#"term(&op["terms"][{i}])?.value()"#)),
             Origin::Global(key)=>Ok(format!(r#"term(&request["runtimeBindings"][{key:?}])?.value()"#)),
+            Origin::ContextArray(name,types,j)=>{
+                let rows=req.context.iter().enumerate().filter(|(_, (predicate,row))| predicate==&name && row.iter().map(GroundTerm::type_name).eq(types.iter().map(String::as_str))).map(|(i,_)|i.to_string()).collect::<Vec<_>>().join(",");
+                Ok(format!(r#"Value::Array([{rows}].into_iter().map(|i|term(&request["contextFacts"][i]["terms"][{j}]).map(|v|v.value())).collect::<Result<_,_>>()?)"#))
+            }
             Origin::ContextColumn(rows,j)=>Ok(format!(r#"Value::Array([{}].into_iter().map(|i|term(&request["contextFacts"][i]["terms"][{j}]).map(|v|v.value())).collect::<Result<_,_>>()?)"#,rows.iter().map(usize::to_string).collect::<Vec<_>>().join(","))),
             _=>Err("Unexpected proof input"),
         }).collect::<Result<Vec<_>,_>>()?.join(",");

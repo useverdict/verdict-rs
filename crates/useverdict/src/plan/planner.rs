@@ -76,7 +76,7 @@ impl Planner<'_> {
             });
         let array = matches!(
             self.origins[i],
-            Origin::Candidates | Origin::ContextColumn(..)
+            Origin::Candidates | Origin::ContextColumn(..) | Origin::ContextArray(..)
         );
         let value = if self.profile.array_scans {
             Expr::TypedBind(
@@ -144,6 +144,21 @@ impl Planner<'_> {
     /// Split a mapped scalar inequality into two indexable ranges. Keep
     /// dynamic tags, entity identity and local joins on the equality path.
     fn inequality(&self, left: &Slot, right: &Slot) -> Expr {
+        let uuid = |slot: &Slot| matches!(&slot.value, Expr::Native(_,ty) if ty=="uuid");
+        if self.profile.array_scans && left.ty() == right.ty() && uuid(left) != uuid(right) {
+            let text = |slot: &Slot| {
+                if uuid(slot) {
+                    Expr::Cast(self.arena.expr(slot.value.clone()), Storage::Text)
+                } else {
+                    slot.value.clone()
+                }
+            };
+            return text(left).collate(&self.arena).compare(
+                Comparison::Ne,
+                text(right),
+                &self.arena,
+            );
+        }
         let fallback = || left.eq(right, &self.arena).negate(&self.arena);
         if !self.profile.array_scans
             || left.ty() != right.ty()
@@ -717,11 +732,9 @@ impl Planner<'_> {
             return false;
         };
         if !def.mappings.is_empty()
-            || self
-                .request
-                .context
-                .iter()
-                .any(|(name, row)| name == predicate_name(id) && row.len() == id.1)
+            || self.request.context.iter().any(|(name, row)| {
+                name == predicate_name(id) && row.len() == id.1 && def.accepts_context(row)
+            })
             || (def.declared
                 && self.store.is_none_or(|store| {
                     store.data().tables.iter().any(|t| {
@@ -851,7 +864,7 @@ impl Planner<'_> {
             if self.profile.array_scans || mapped {
                 let mut groups = BTreeMap::<Vec<&str>, Vec<usize>>::new();
                 for (i, (name, row)) in self.request.context.iter().enumerate() {
-                    if name == predicate_name(id) && row.len() == id.1 {
+                    if name == predicate_name(id) && row.len() == id.1 && def.accepts_context(row) {
                         groups
                             .entry(row.iter().map(GroundTerm::type_name).collect())
                             .or_default()
@@ -868,7 +881,21 @@ impl Planner<'_> {
                         .iter()
                         .enumerate()
                         .map(|(j, ty)| {
-                            if rows.is_empty() && self.profile.array_scans {
+                            if def.context
+                                && mapped
+                                && (!self.program.invariants.is_empty()
+                                    || !self.program.context_modes.is_empty())
+                            {
+                                self.bind(
+                                    Origin::ContextArray(
+                                        predicate_name(id).into(),
+                                        types.iter().map(|s| s.to_string()).collect(),
+                                        j,
+                                    ),
+                                    ty,
+                                )
+                                .value
+                            } else if rows.is_empty() && self.profile.array_scans {
                                 Expr::Native(
                                     self.arena.expr(Expr::Text("{}".into())),
                                     match *ty {
@@ -922,7 +949,8 @@ impl Planner<'_> {
                 }
             } else {
                 for (i, (name, row)) in self.request.context.iter().enumerate() {
-                    if name != predicate_name(id) || row.len() != id.1 {
+                    if name != predicate_name(id) || row.len() != id.1 || !def.accepts_context(row)
+                    {
                         continue;
                     }
                     let slots = row
@@ -2026,7 +2054,31 @@ impl Planner<'_> {
                     continue;
                 }
             }
-            rows.push((block, slots, children.clone()));
+            let mut proof = children.clone();
+            if self.request.mode == Mode::Proof {
+                for item in &clause.evidence {
+                    let source = &item.source;
+                    let mut metadata = serde_json::json!({"id":source.id,"rule":source.rule});
+                    if let Some(label) = &source.label {
+                        metadata["label"] = label.clone().into();
+                    }
+                    if let Some(rationale) = &source.rationale {
+                        metadata["rationale"] = rationale.clone().into();
+                    }
+                    let mut parts =
+                        vec![Expr::Text(String::new()), Expr::Text(metadata.to_string())];
+                    if let Some(atom) = &item.fact {
+                        let fields = atom
+                            .terms
+                            .iter()
+                            .map(|term| self.term(term, &env))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        parts.push(proof_fact(&atom.relation, &fields, &self.arena));
+                    }
+                    proof.push(Expr::JsonArray(self.arena.expressions(parts)));
+                }
+            }
+            rows.push((block, slots, proof));
         }
         if decision
             && rows.len() > 1
@@ -2409,6 +2461,15 @@ impl Planner<'_> {
                 Expr::Reference(..) => Expr::JsonArray(self.arena.expressions(vec![premises])),
                 other => other,
             };
+            let value =
+                if self.request.predicate == "authorize" && !self.program.invariants.is_empty() {
+                    Expr::JsonArray(self.arena.expressions(vec![
+                        Expr::Premises(self.arena.expr(value)),
+                        proof_fact(&("authorize".into(), slots.len()), &slots, &self.arena),
+                    ]))
+                } else {
+                    value
+                };
             block.project(value, "premises");
         }
         if block.projection.is_empty() {
@@ -2427,8 +2488,19 @@ impl Planner<'_> {
                 ));
             }
             Mode::Bindings => {
-                block.distinct =
-                    self.request.predicate == "authorize" || !self.request.candidates.is_empty()
+                block.distinct = self.request.predicate == "authorize"
+                    || !self.request.candidates.is_empty()
+                    || (self.program.database.is_some()
+                        && (!self.program.invariants.is_empty()
+                            || self.program.definitions[id].clauses.iter().any(|c| {
+                                c.joins.iter().any(|a| {
+                                    self.program.definitions[&a.relation]
+                                        .mappings
+                                        .iter()
+                                        .any(|m| !m.primary_key.is_empty())
+                                })
+                            }))
+                        && !invariant::unique_projection(self.program, id, self.request))
             }
             Mode::Proof => {
                 if walk {

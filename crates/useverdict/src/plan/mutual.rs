@@ -107,7 +107,10 @@ impl Planner<'_> {
             );
             if def.context || (def.declared && self.program.database.is_none()) {
                 for (i, (predicate, row)) in self.request.context.iter().enumerate() {
-                    if predicate != &member.0 || row.len() != member.1 {
+                    if predicate != predicate_name(member)
+                        || row.len() != member.1
+                        || !def.accepts_context(row)
+                    {
                         continue;
                     }
                     let slots = row

@@ -120,6 +120,9 @@ fn pg_binding(value: &Value) -> Result<PgBinding<'_>, String> {
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             ),
+            // An empty array has no element type. The generated SQL supplies
+            // the target array cast, so bind its PostgreSQL text spelling.
+            None => PgBinding::Text("{}"),
             _ => return Err("Invalid array".into()),
         },
     })
