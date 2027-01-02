@@ -693,12 +693,16 @@ export async function readArtifact(api, runId) {
       expected["frontend-pg"] = [289, "rust-pg"];
       expected["frontend-sqlite"] = [289, "rust-sqlite"];
     }
+    if (report.suites.some(suite => suite.id.startsWith("invariants-"))) {
+      expected["invariants-pg"] = [55, "rust-pg"];
+      expected["invariants-sqlite"] = [110, "rust-sqlite"];
+    }
     return report.mode === "smoke" &&
       report.suites.length === Object.keys(expected).length &&
       Object.entries(expected).every(([id, [minimum, ...names]]) =>
         report.suites.some(suite => suite.id === id &&
           suite.requested === minimum && !suite.replayedSeeds &&
-          (!id.startsWith("frontend-") || (suite.completed === minimum &&
+          (!(id.startsWith("frontend-") || id.startsWith("invariants-")) || (suite.completed === minimum &&
             suite.targets.every(t => !t.partial && !t.skipped &&
               t.passed + t.knownFailed + t.newFailed === minimum))) &&
           suite.targets.length === names.length &&

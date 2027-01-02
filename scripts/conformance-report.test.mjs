@@ -173,3 +173,15 @@ test('readArtifact accepts only the complete frontend pair with matching targets
     assert.equal(await reporter.readArtifact(smokeArtifact(extra), 1), null);
   }
 });
+
+test('readArtifact requires complete invariant campaigns for both dialects', async () => {
+  const pg = smokeSuite('invariants-pg', 55, 'rust-pg');
+  const sqlite = smokeSuite('invariants-sqlite', 110, 'rust-sqlite');
+  assert.ok(await reporter.readArtifact(smokeArtifact([pg, sqlite]), 1));
+  for (const extra of [
+    [pg], [sqlite], [pg, smokeSuite('invariants-sqlite', 110, 'rust-pg')],
+    [pg, smokeSuite('invariants-sqlite', 109, 'rust-sqlite')],
+  ]) {
+    assert.equal(await reporter.readArtifact(smokeArtifact(extra), 1), null);
+  }
+});

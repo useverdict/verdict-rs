@@ -13,7 +13,7 @@ const count = mode === 'smoke' ? 25 : 250;
 const manifestPath = 'conformance-targets.json';
 const baselinePath = 'conformance-baseline.json';
 const {targets} = JSON.parse(readFileSync(manifestPath));
-const {readBaseline, frontendCases, scenarios, replaySeeds, generateNegativeCase, createNegativeWorker} =
+const {readBaseline, generateInvariantCases, frontendCases, scenarios, replaySeeds, generateNegativeCase, createNegativeWorker} =
   await import(pathToFileURL(process.env.CONFORMANCE_MODULE));
 const baseline = readBaseline(baselinePath);
 const started = performance.now();
@@ -60,7 +60,7 @@ function recordNegative(seed, score) {
 
 function invoke(args) {
   const command = cli.endsWith('.js') ? [process.execPath, cli] : [cli];
-  if (!args[0].endsWith('fanout')) args.push('--out-dir', outDir);
+  if (args[0] !== 'invariants' && !args[0].endsWith('fanout')) args.push('--out-dir', outDir);
   const result = spawnSync(command[0], [...command.slice(1), ...args, '--json'], {
     encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: mode === "full" ? 1800000 : 300000,
   });
@@ -150,6 +150,59 @@ function runFrontend(dialect) {
   campaign.exitCode = campaign.fatal ? 1 : 0;
 }
 
+function runInvariants(dialect) {
+  suiteStarted = performance.now();
+  const suite = 'invariants-' + dialect;
+  const target = 'rust-' + dialect;
+  // Deductive bundles use the SQLite split store. PostgreSQL runs mapped cases only.
+  const level = dialect === 'pg' ? 2 : undefined;
+  const cases = new Map(generateInvariantCases({dialect, level, seeds: count}).map(c => [c.seed, c]));
+  const args = ['invariants', '--dialect', dialect, '--seeds', String(count),
+    '--worker', workerArg(target, '--stdio')];
+  if (level) args.push('--level', String(level));
+  const result = invoke(args);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.cases, cases.size);
+  assert.equal(summary.passed + summary.failures.length, cases.size);
+  assert.equal(summary.fatal, summary.failures.length > 0);
+  assert.equal(result.status, summary.fatal ? 1 : 0);
+
+  const known = new Map();
+  for (const entry of baseline.filter(e => e.suite === suite)) {
+    assert.equal(entry.target, target);
+    const seed = entry.seed_or_scenario;
+    if (mode === 'smoke' && !cases.has(seed)) continue;
+    assert.ok(cases.has(seed) && !known.has(seed), seed);
+    known.set(seed, entry.check_id);
+  }
+  const diagnostics = [];
+  let knownFailed = 0;
+  for (const {worker, seed, failure} of summary.failures) {
+    assert.equal(worker, target);
+    const bundle = cases.get(seed);
+    assert.ok(cases.delete(seed), seed);
+    const check = ['invariant', failure.request, failure.holds, failure.reason].join('/');
+    if (known.get(seed) === check) {
+      knownFailed++;
+    } else {
+      // Save only new failures to avoid shrinking every known case on each run.
+      const dir = join(outDir, suite);
+      mkdirSync(dir, {recursive: true});
+      const path = join(dir, seed + '.json');
+      writeFileSync(path, JSON.stringify({id: seed, bundle}, null, 2) + '\n');
+      diagnostics.push(target + ' ' + seed + ': ' + check + ' ' + path);
+    }
+    known.delete(seed);
+  }
+  for (const seed of known.keys()) diagnostics.push(target + ' ' + seed + ': stale invariant baseline');
+  recordTarget(suite, target, summary.cases, {
+    passed: summary.passed, knownFailed, newFailed: summary.failures.length - knownFailed,
+    skipped: 0, signatures: {},
+  });
+  const fatal = diagnostics.length > 0;
+  Object.assign(results.get(suite), {diagnostics, fatal, exitCode: Number(fatal)});
+}
+
 function runGated(suite, active) {
   suiteStarted = performance.now();
   const args = [suite.split('-')[0], '--baseline', baselinePath, '--manifest', manifestPath];
@@ -160,7 +213,8 @@ function runGated(suite, active) {
   const dialect = active[0].dialect;
   const minimum = isScenarioSuite ? scenarios(dialect).length : count;
   if (!isScenarioSuite) args.push('--seeds', String(count));
-  if (suite !== 'level1') args.push('--dialect', dialect, '--sql-oracle', 'blood');
+  if (suite !== 'level1') args.push('--dialect', dialect, '--sql-oracle', 'blood',
+    '--sql-oracle-release', 'scripts/verdict-blood-v0.0.10.json');
   for (const {target, capability} of active) {
     if (capability.startsWith('aot-')) continue;
     args.push('--worker', workerArg(target, capability === 'inline-sql' ? '--stdio --inline-sql' : '--stdio'));
@@ -231,6 +285,7 @@ for (const target of active) {
 }
 for (const dialect of ['pg', 'sqlite']) {
   runFrontend(dialect);
+  runInvariants(dialect);
   suites.set('scenarios-' + dialect, suites.get('level2-' + dialect));
 }
 for (const [suite, group] of suites) runGated(suite, group);
@@ -242,7 +297,10 @@ runFanout('prove-fanout-sqlite', 'rust-sqlite', ['prove-fanout', '--dialect', 's
 runFanout('prove-fanout-level1', 'rust-level1', ['prove-fanout', '--dialect', 'sqlite', '--level', '1']);
 await runNegative();
 for (const entry of baseline) {
-  if (entry.suite === 'frontend-pg' || entry.suite === 'frontend-sqlite') continue;
+  if (entry.suite.startsWith('frontend-') || entry.suite.startsWith('invariants-')) {
+    assert.ok(results.has(entry.suite), entry.suite);
+    continue;
+  }
   const local = entry.suite === 'negative';
   assert.ok(local ? entry.target === 'rust-negative'
     : suites.get(entry.suite)?.some(t => t.target === entry.target), entry.target);
