@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkGatedScore, checkScore, readGatedSummary, negativeScore } from './conformance-report.mjs';
@@ -104,4 +107,69 @@ test('smoke only counts selected AOT seeds while full includes replayed seeds', 
   ).knownFailed;
   assert.equal(count(['level2-aot-0']), 1);
   assert.equal(count(entries.map(e => e.seed_or_scenario)), 3);
+});
+
+function smokeSuite(id, requested, ...names) {
+  return {
+    id, requested, completed: requested,
+    targets: names.map(target => ({
+      target, suiteId: id, requested, completed: requested, passed: requested,
+      knownFailed: 0, newFailed: 0, skipped: 0,
+    })),
+  };
+}
+
+function smokeArtifact(extra = []) {
+  const pg = ['rust-pg', 'rust-pg-inline'];
+  const aot = ['rust-pg-aot-specialized', 'rust-pg-aot-shared'];
+  const suites = [
+    smokeSuite('level1', 25, 'rust-level1'),
+    smokeSuite('level2-pg', 25, ...pg),
+    smokeSuite('level2-pg-aot', 25, ...aot),
+    smokeSuite('level2-sqlite', 25, 'rust-sqlite'),
+    smokeSuite('scenarios-pg', 19, ...pg),
+    smokeSuite('scenarios-pg-aot', 19, ...aot),
+    smokeSuite('scenarios-sqlite', 19, 'rust-sqlite'),
+    smokeSuite('negative', 26, 'rust-negative'),
+    smokeSuite('fanout', 1, 'rust-pg'),
+    smokeSuite('prove-fanout-pg', 1, 'rust-pg'),
+    smokeSuite('prove-fanout-sqlite', 1, 'rust-sqlite'),
+    smokeSuite('prove-fanout-level1', 1, 'rust-level1'),
+    ...extra,
+  ];
+  const report = reporter.buildConformanceReport({mode: 'smoke', elapsedMs: 1, suites});
+  const cwd = mkdtempSync(join(tmpdir(), 'smoke-fixture-'));
+  try {
+    writeFileSync(join(cwd, 'conformance-smoke.json'), JSON.stringify(report));
+    const zip = execFileSync('zip', ['-q', '-', 'conformance-smoke.json'], {cwd});
+    return async path => {
+      if (path.startsWith('/actions/workflows/')) return {workflow_runs: [{id: 1, head_sha: 'base'}]};
+      if (path.endsWith('/zip')) return zip;
+      return {artifacts: [{id: 1, name: 'conformance-report', size_in_bytes: zip.length}]};
+    };
+  } finally {
+    rmSync(cwd, {recursive: true, force: true});
+  }
+}
+
+test('findBaseline accepts a historical smoke artifact without frontend suites', async () => {
+  const baseline = await reporter.findBaseline(smokeArtifact(), 'main', 1);
+  assert.equal(baseline.headSha, 'base');
+});
+
+test('readArtifact accepts only the complete frontend pair with matching targets and counts', async () => {
+  const pg = smokeSuite('frontend-pg', 289, 'rust-pg');
+  const sqlite = smokeSuite('frontend-sqlite', 289, 'rust-sqlite');
+  const report = await reporter.readArtifact(smokeArtifact([pg, sqlite]), 1);
+  assert.equal(report.suites.length, 14);
+  const incomplete = smokeSuite('frontend-pg', 289, 'rust-pg');
+  incomplete.completed = incomplete.targets[0].completed = incomplete.targets[0].passed = 288;
+  for (const extra of [
+    [pg], [sqlite], [pg, smokeSuite('frontend-sqlite', 289, 'rust-pg')],
+    [smokeSuite('frontend-pg', 288, 'rust-pg'), sqlite],
+    [incomplete, sqlite], [pg, sqlite, smokeSuite('unknown', 1, 'rust-pg')],
+    [smokeSuite('unknown', 1, 'rust-pg')],
+  ]) {
+    assert.equal(await reporter.readArtifact(smokeArtifact(extra), 1), null);
+  }
 });

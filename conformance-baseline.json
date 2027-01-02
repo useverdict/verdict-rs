@@ -1,1 +1,602 @@
-[]
+[
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "D800",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "DC00",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "allow-authorization",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "deny-authorization",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "fact-only",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend102",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend109",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend132",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend14",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend147",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend157",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend160",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend161",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend180",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend184",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend31",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend44",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend71",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend73",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend79",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend84",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "frontend95",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "ignore-database-directives",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-allow-general",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-attribute",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-conjunction",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-constant",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-context",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-negative",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-negative-if",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-ordinals",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-parity",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-positive",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "invariant-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "labels-globals",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "labels-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "labels-tag",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "labels-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "mapping-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "mapping-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "root-program-block",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "semicolons",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "sqlite-pg-only-type",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "tags-managed",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "tags-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "tags-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "user-policy-tag",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "verify",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-pg",
+    "suite": "frontend-pg",
+    "seed_or_scenario": "wildcard",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "D800",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "DC00",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "allow-authorization",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "deny-authorization",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "fact-only",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend102",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend109",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend132",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend14",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend147",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend157",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend160",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend161",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend180",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend184",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend31",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend44",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend71",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend73",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend79",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend84",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "frontend95",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "ignore-database-directives",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-allow-general",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-attribute",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-conjunction",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-constant",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-context",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-negative",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-negative-if",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-ordinals",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-parity",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-positive",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "invariant-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "labels-globals",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "labels-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "labels-tag",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "labels-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "mapping-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "mapping-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "root-program-block",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "semicolons",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "sqlite-pg-only-type",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "tags-managed",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "tags-mapped",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "tags-test",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "user-policy-tag",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "verify",
+    "check_id": "frontend"
+  },
+  {
+    "target": "rust-sqlite",
+    "suite": "frontend-sqlite",
+    "seed_or_scenario": "wildcard",
+    "check_id": "frontend"
+  }
+]
