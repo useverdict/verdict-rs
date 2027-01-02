@@ -13,7 +13,7 @@ const count = mode === 'smoke' ? 25 : 250;
 const manifestPath = 'conformance-targets.json';
 const baselinePath = 'conformance-baseline.json';
 const {targets} = JSON.parse(readFileSync(manifestPath));
-const {readBaseline, scenarios, replaySeeds, generateNegativeCase, createNegativeWorker} =
+const {readBaseline, frontendCases, scenarios, replaySeeds, generateNegativeCase, createNegativeWorker} =
   await import(pathToFileURL(process.env.CONFORMANCE_MODULE));
 const baseline = readBaseline(baselinePath);
 const started = performance.now();
@@ -102,6 +102,54 @@ async function runNegative() {
   }
 }
 
+// Frontend diagnostics name the case before the colon. Only exact target and
+// case matches can consume a waiver. Oracle and fixture errors stay fatal.
+function runFrontend(dialect) {
+  suiteStarted = performance.now();
+  const suite = 'frontend-' + dialect;
+  const target = 'rust-' + dialect;
+  const seeds = 200;
+  const names = new Set(frontendCases(seeds).map(c => c.name));
+  const result = invoke(['frontend', '--dialect', dialect, '--seeds', String(seeds),
+    '--worker', workerArg(target, '--frontend-stdio')]);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.completed, names.size);
+  assert.deepEqual(summary.skipped, []);
+  assert.ok(Array.isArray(summary.issues));
+  assert.equal(summary.fatal, summary.issues.length > 0);
+  assert.equal(result.status, summary.fatal ? 1 : 0);
+  const known = new Set();
+  for (const entry of baseline.filter(e => e.suite === suite)) {
+    assert.equal(entry.target, target);
+    assert.equal(entry.check_id, 'frontend');
+    assert.ok(names.has(entry.seed_or_scenario), entry.seed_or_scenario);
+    known.add(entry.seed_or_scenario);
+  }
+  const failed = new Set();
+  const diagnostics = [];
+  for (const issue of summary.issues) {
+    const match = /^(\S+) (\S+): /.exec(issue);
+    if (!match || match[1] !== target || !names.has(match[2])) {
+      diagnostics.push(issue);
+      continue;
+    }
+    failed.add(match[2]);
+    if (!known.has(match[2])) diagnostics.push(issue);
+  }
+  for (const name of known) {
+    if (!failed.has(name)) diagnostics.push(target + ' ' + name + ': stale frontend baseline');
+  }
+  const knownFailed = [...failed].filter(name => known.has(name)).length;
+  recordTarget(suite, target, names.size, {
+    passed: names.size - failed.size, knownFailed, newFailed: failed.size - knownFailed,
+    skipped: 0, signatures: {},
+  });
+  const campaign = results.get(suite);
+  campaign.diagnostics = diagnostics;
+  campaign.fatal = diagnostics.length > 0;
+  campaign.exitCode = campaign.fatal ? 1 : 0;
+}
+
 function runGated(suite, active) {
   suiteStarted = performance.now();
   const args = [suite.split('-')[0], '--baseline', baselinePath, '--manifest', manifestPath];
@@ -182,6 +230,7 @@ for (const target of active) {
   suites.set(target.suite, group);
 }
 for (const dialect of ['pg', 'sqlite']) {
+  runFrontend(dialect);
   suites.set('scenarios-' + dialect, suites.get('level2-' + dialect));
 }
 for (const [suite, group] of suites) runGated(suite, group);
@@ -193,6 +242,7 @@ runFanout('prove-fanout-sqlite', 'rust-sqlite', ['prove-fanout', '--dialect', 's
 runFanout('prove-fanout-level1', 'rust-level1', ['prove-fanout', '--dialect', 'sqlite', '--level', '1']);
 await runNegative();
 for (const entry of baseline) {
+  if (entry.suite === 'frontend-pg' || entry.suite === 'frontend-sqlite') continue;
   const local = entry.suite === 'negative';
   assert.ok(local ? entry.target === 'rust-negative'
     : suites.get(entry.suite)?.some(t => t.target === entry.target), entry.target);

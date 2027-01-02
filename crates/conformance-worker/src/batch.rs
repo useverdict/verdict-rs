@@ -28,7 +28,7 @@ pub fn run(output: &mut impl Write) -> io::Result<()> {
                 slots.push(None);
                 frames.push(frame);
             }
-            _ => slots.push(Some(evaluate(&line, false, "dynamic"))),
+            _ => slots.push(Some(evaluate(&line, "dynamic"))),
         }
     }
     let modes = if frames.is_empty() {

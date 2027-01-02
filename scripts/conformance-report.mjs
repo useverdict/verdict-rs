@@ -687,11 +687,20 @@ export async function readArtifact(api, runId) {
       "prove-fanout-sqlite": [1, "rust-sqlite"],
       "prove-fanout-level1": [1, "rust-level1"],
     };
+    // Historical baselines predate the frontend campaigns. New reports must
+    // include both dialects, each with the full set of stateless cases.
+    if (report.suites.some(suite => suite.id.startsWith("frontend-"))) {
+      expected["frontend-pg"] = [289, "rust-pg"];
+      expected["frontend-sqlite"] = [289, "rust-sqlite"];
+    }
     return report.mode === "smoke" &&
       report.suites.length === Object.keys(expected).length &&
       Object.entries(expected).every(([id, [minimum, ...names]]) =>
         report.suites.some(suite => suite.id === id &&
           suite.requested === minimum && !suite.replayedSeeds &&
+          (!id.startsWith("frontend-") || (suite.completed === minimum &&
+            suite.targets.every(t => !t.partial && !t.skipped &&
+              t.passed + t.knownFailed + t.newFailed === minimum))) &&
           suite.targets.length === names.length &&
           suite.targets.every(t => t.suiteId === id && t.requested === suite.requested) &&
           names.every(name => suite.targets.some(t => t.target === name)))

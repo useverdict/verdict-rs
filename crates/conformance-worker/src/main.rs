@@ -1,4 +1,5 @@
 mod batch;
+mod frontend;
 mod runtime;
 mod wire;
 use serde::Deserialize;
@@ -45,27 +46,25 @@ struct NegativeRequest<'a> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (negative, batch) = match args
+    let mode = match args
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["--stdio"] | ["--stdio", "--inline-sql"] => (false, false),
-        ["--negative-stdio"] => (true, false),
-        ["--aot-batch"] => (false, true),
+        ["--stdio"] => "dynamic",
+        ["--stdio", "--inline-sql"] => "inline",
+        ["--negative-stdio"] => "negative",
+        ["--aot-batch"] => "batch",
+        ["--frontend-stdio"] => "frontend",
         _ => return Err(usage()),
     };
     let mut output = io::stdout().lock();
-    if batch {
+    if mode == "batch" {
         return batch::run(&mut output);
     }
     for line in io::stdin().lock().split(b'\n') {
-        let response = evaluate(
-            &line?,
-            negative,
-            if args.len() > 1 { "inline" } else { "dynamic" },
-        );
+        let response = evaluate(&line?, mode);
         send(&mut output, &response)?;
     }
     Ok(())
@@ -74,7 +73,7 @@ fn main() -> io::Result<()> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "Expected --stdio, --aot-batch or --negative-stdio",
+        "Expected --stdio, --aot-batch --frontend-stdio or --negative-stdio",
     )
 }
 
@@ -84,11 +83,11 @@ fn send(output: &mut impl Write, response: &impl serde::Serialize) -> io::Result
     output.flush()
 }
 
-fn evaluate(line: &[u8], negative: bool, mode: &str) -> Value {
-    let result = if negative {
-        validate(line)
-    } else {
-        run(line, mode)
+fn evaluate(line: &[u8], mode: &str) -> Value {
+    let result = match mode {
+        "frontend" => frontend::evaluate(line),
+        "negative" => validate(line),
+        _ => run(line, mode),
     };
     result.unwrap_or_else(|| {
         let id=serde_json::from_slice::<RequestId>(line).map(|request| request.id).unwrap_or_default();
