@@ -34,11 +34,11 @@ impl From<String> for Error {
         Self::InvalidSql { offset: 0, message }
     }
 }
-pub fn inline_sql(policy: &str, sql: &str) -> Result<String, Error> {
-    let client = AuthorizationClient::postgres(policy).map_err(Error::Policy)?;
+pub fn inline_sql(program: &str, sql: &str) -> Result<String, Error> {
+    let client = AuthorizationClient::postgres(program).map_err(Error::Policy)?;
     expand(&client, sql, &BTreeMap::new())
 }
-/// Expand calls using the policy's logical types and the host's own bind slots.
+/// Expand calls using the program's logical types and the host's own bind slots.
 pub fn expand(
     client: &AuthorizationClient,
     sql: &str,
@@ -134,7 +134,7 @@ pub fn expand_with_context(
     result.push_str(&sql[last..]);
     Ok(result)
 }
-/// A CTE in the host can capture an unqualified policy relation.
+/// A CTE in the host can capture an unqualified program relation.
 fn check_shadowing(program: &useverdict::clause::Program, tokens: &[&str]) -> Result<(), String> {
     for (i, t) in tokens.iter().enumerate() {
         if !t.eq_ignore_ascii_case("as") || i == 0 {

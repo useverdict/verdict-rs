@@ -73,7 +73,7 @@ fn main() -> io::Result<()> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "Expected --stdio, --aot-batch --frontend-stdio or --negative-stdio",
+        "Expected --stdio, --aot-batch, --frontend-stdio or --negative-stdio",
     )
 }
 
