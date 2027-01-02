@@ -143,8 +143,11 @@ pub struct GeneralClient {
 }
 impl GeneralClient {
     pub fn new(source: &str) -> Result<Self, String> {
-        let program = crate::language::compile(source)?;
+        Self::compile(source, "sqlite")
+    }
 
+    fn compile(source: &str, dialect: &str) -> Result<Self, String> {
+        let program = crate::language::compile_sdk(source, dialect)?;
         Ok(Self {
             program: Arc::new(program),
             shared: false,
@@ -153,7 +156,7 @@ impl GeneralClient {
     }
 
     pub fn postgres(source: &str) -> Result<Self, String> {
-        let mut client = Self::new(source)?;
+        let mut client = Self::compile(source, "postgres")?;
         if client.program.database.as_deref() == Some("sqlite") {
             return Err("Expected a PostgreSQL policy".into());
         }

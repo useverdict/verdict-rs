@@ -12,27 +12,27 @@ mod queries;
 pub use queries::QueryConfig;
 
 /// Generate typed PostgreSQL authorization methods for the selected actions.
-pub fn generate(policy: &str, mode: ModeSelection, actions: &[String]) -> Result<String, Error> {
-    generate_with_queries(policy, mode, actions, &[])
+pub fn generate(program: &str, mode: ModeSelection, actions: &[String]) -> Result<String, Error> {
+    generate_with_queries(program, mode, actions, &[])
 }
 /// Generate numbered query methods for a finite set of argument shapes.
 pub fn generate_batch(
-    policy: &str,
+    program: &str,
     mode: ModeSelection,
     actions: &[String],
     queries: &[Query],
 ) -> Result<String, Error> {
-    generate_batch_for(policy, mode, actions, queries, &[])
+    generate_batch_for(program, mode, actions, queries, &[])
 }
-/// Include explicit actor and resource pairs when policy signatures are polymorphic.
+/// Include explicit actor and resource pairs when program signatures are polymorphic.
 pub fn generate_batch_for(
-    policy: &str,
+    program: &str,
     mode: ModeSelection,
     actions: &[String],
     queries: &[Query],
     pairs: &[(String, String)],
 ) -> Result<String, Error> {
-    let mut g = Generator::new(policy, mode)?;
+    let mut g = Generator::new(program, mode)?;
     if !actions.is_empty() {
         g.authorization(actions, pairs, true)?;
     }
@@ -43,12 +43,12 @@ pub fn generate_batch_for(
 }
 /// Generate authorization methods and named checks or projected queries.
 pub fn generate_with_queries(
-    policy: &str,
+    program: &str,
     mode: ModeSelection,
     actions: &[String],
     queries: &[QueryConfig],
 ) -> Result<String, Error> {
-    let mut g = Generator::new(policy, mode)?;
+    let mut g = Generator::new(program, mode)?;
     g.authorization(actions, &[], false)?;
     for q in queries {
         g.query(q)?;
@@ -154,8 +154,8 @@ fn ident(name: &str) -> Result<&str, Error> {
     Ok(name)
 }
 impl Generator {
-    fn new(policy: &str, mode: ModeSelection) -> Result<Self, Error> {
-        let client = useverdict::GeneralClient::postgres(policy).map_err(Error::Policy)?;
+    fn new(source: &str, mode: ModeSelection) -> Result<Self, Error> {
+        let client = useverdict::GeneralClient::postgres(source).map_err(Error::Policy)?;
         let program = client.program();
         let mut inputs = Inputs::default();
         let mut entities = BTreeSet::new();

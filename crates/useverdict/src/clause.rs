@@ -126,91 +126,13 @@ impl Clause {
             }
         }
     }
-
-    /// Establish binding obligations before eliminating equalities.
-    fn bind(&mut self) -> Result<(), String> {
-        let mut bound: BTreeSet<String> = self
-            .joins
-            .iter()
-            .flat_map(|a| &a.terms)
-            .filter_map(Term::variable)
-            .map(str::to_owned)
-            .collect();
-        loop {
-            let before = bound.len();
-            for test in &self.tests {
-                if let Test::Compare(l, op, r) = test {
-                    if op != "=" {
-                        continue;
-                    }
-                    for (target, source) in [(l, r), (r, l)] {
-                        if let Term::Var(name) = target {
-                            if source.variable().is_none_or(|v| bound.contains(v))
-                                && bound.insert(name.clone())
-                            {
-                                self.equalities.push((name.clone(), source.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-            if before == bound.len() {
-                break;
-            }
-        }
-        let missing = |t: &Term| t.variable().is_some_and(|v| !bound.contains(v));
-        for (index, t) in self.head.terms.iter().enumerate() {
-            if missing(t) || *t == Term::Wildcard {
-                self.unbound.push(index)
-            }
-        }
-        let missing = |t: &Term| missing(t) && !self.head.terms.contains(t);
-        for test in &self.tests {
-            let invalid = match test {
-                Test::Compare(l, _, r) => missing(l) || missing(r),
-                Test::Not(a) => a.terms.iter().any(missing),
-            };
-            if invalid {
-                return Err(format!("unbound test in {}", self.head.relation.0));
-            }
-        }
-        if self.head.relation.0 == "allow"
-            && self.unbound.iter().any(|&i| {
-                self.head.terms[i] != Term::Wildcard && (i != 0 || self.head.types[i].is_empty())
-            })
-        {
-            return Err("unbound allow output".into());
-        }
-        Ok(())
-    }
 }
 
 impl Program {
-    pub(crate) fn validate(&mut self) -> Result<(), String> {
-        if self.definitions.is_empty() {
-            return Err("empty policy".into());
-        }
-        for def in self.definitions.values_mut() {
-            for clause in &mut def.clauses {
-                clause.bind()?
-            }
-        }
-        for def in self.definitions.values() {
-            for clause in &def.clauses {
-                for (atom, _) in clause.inputs() {
-                    if !self.definitions.contains_key(&atom.relation) {
-                        return Err(format!(
-                            "unknown predicate {}/{}",
-                            atom.relation.0, atom.relation.1
-                        ));
-                    }
-                }
-            }
-        }
+    /// Prepare a validated policy for SQL planning.
+    pub(crate) fn lower(&mut self) {
         self.infer_types();
-        self.stratify()?;
         self.linearize_closures();
-        Ok(())
     }
 
     /// A binary closure can advance by one original edge at a time.

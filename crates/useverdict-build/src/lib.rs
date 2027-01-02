@@ -1,6 +1,6 @@
 //! Build-time Rust client generation and PostgreSQL inline SQL expansion for Verdict.
 //!
-//! Run `useverdict-build` from `build.rs` to compile a PostgreSQL `.vd` policy into `$OUT_DIR/verdict.rs` (included via `useverdict::include_verdict!()`, which requires `useverdict` features `aot` and `macros`, or plain `include!` with `aot` alone) and optionally expand `verdict.is_authorized(...)` / `verdict.authorized_ids(...)` calls in host PostgreSQL `.sql` templates into `.gen.sql` files.
+//! Run `useverdict-build` from `build.rs` to compile a PostgreSQL `.vd` program into `$OUT_DIR/verdict.rs` (included via `useverdict::include_verdict!()`, which requires `useverdict` features `aot` and `macros`, or plain `include!` with `aot` alone) and optionally expand `verdict.is_authorized(...)` / `verdict.authorized_ids(...)` calls in host PostgreSQL `.sql` templates into `.gen.sql` files.
 //!
 //! # Configuration (`verdict.gen.yaml` or `configure`)
 //!
@@ -36,7 +36,7 @@
 //!       out: queries/list_docs.gen.sql
 //! ```
 //!
-//! Alternatively, use [`configure`] with [`Builder::mode`], [`Builder::actions`], and [`Builder::queries`] directly in `build.rs`, or call [`generate`] / [`generate_with_queries`] programmatically. [`Builder::generate`] emits `cargo:rerun-if-changed` for the config, policy, and inline `.sql` inputs, writes `$OUT_DIR/verdict.rs` and `.gen.sql` outputs only when contents change, and returns structured [`Error`] values.
+//! Alternatively, use [`configure`] with [`Builder::mode`], [`Builder::actions`], and [`Builder::queries`] directly in `build.rs`, or call [`generate`] / [`generate_with_queries`] programmatically. [`Builder::generate`] emits `cargo:rerun-if-changed` for the config, program, and inline `.sql` inputs, writes `$OUT_DIR/verdict.rs` and `.gen.sql` outputs only when contents change, and returns structured [`Error`] values.
 //!
 //! # Generated Rust API
 //!
@@ -65,7 +65,7 @@
 //!
 //! # Inline SQL expansion (`sqlgen`)
 //!
-//! [`sqlgen::expand`] and [`sqlgen::inline_sql`] rewrite PostgreSQL templates targeting authorization policies (`allow/3`) containing `verdict.is_authorized(Actor(expr), 'action', Resource(expr) [, global => expr, bypass_when => expr, correlated => true|false])` and `verdict.authorized_ids(...)` (with single-quoted action literals) into distinct `.gen.sql` outputs without executing SQL, returning [`sqlgen::Error`] on failure. Single-quoted strings, `E'...'` escapes, dollar-quoted blocks, `--` comments, and nested `/* ... */` comments are preserved, and root-table elision runs when `is_authorized` references a host table's `@primary_key`. Emitted text comparisons use `COLLATE "C"`; index mapped text columns with `COLLATE "C"` accordingly. For policies declaring `@context` relations, use [`sqlgen::expand_without_context`] when a host query is known to execute with no runtime context facts.
+//! [`sqlgen::expand`] and [`sqlgen::inline_sql`] rewrite PostgreSQL templates targeting authorization programs (`allow/3`) containing `verdict.is_authorized(Actor(expr), 'action', Resource(expr) [, global => expr, bypass_when => expr, correlated => true|false])` and `verdict.authorized_ids(...)` (with single-quoted action literals) into distinct `.gen.sql` outputs without executing SQL, returning [`sqlgen::Error`] on failure. Single-quoted strings, `E'...'` escapes, dollar-quoted blocks, `--` comments, and nested `/* ... */` comments are preserved, and root-table elision runs when `is_authorized` references a host table's `@primary_key`. Emitted text comparisons use `COLLATE "C"`; index mapped text columns with `COLLATE "C"` accordingly. For programs declaring `@context` relations, use [`sqlgen::expand_without_context`] when a host query is known to execute with no runtime context facts.
 //!
 //! Static host-SQL lints can be configured under `sql.lint` (`"error"`, `"warn"`, `"off"`) or suppressed per call with `-- verdict-sql: allow(<code>)`:
 //!
@@ -73,9 +73,9 @@
 //! - **Default `warn`:** `negated-authorization-filter`, `unguarded-projection-only`, `outer-join-missing-correlated`, `self-table-in-locking-query`.
 //! - **Default `off`:** `recursive-in-subquery`.
 //!
-//! # Policy requirements
+//! # Program requirements
 //!
-//! `useverdict-build` targets `@database("postgres")` policies. `allow` rules use concrete uppercase entity types, variable-action rules use configured `actions`, `@context` relations use a single concrete signature per relation, and polymorphic predicates in [`QueryConfig::query`] use explicit type qualifiers.
+//! `useverdict-build` targets `@database("postgres")` programs. `allow` rules use concrete uppercase entity types, variable-action rules use configured `actions`, `@context` relations use a single concrete signature per relation, and polymorphic predicates in [`QueryConfig::query`] use explicit type qualifiers.
 mod generator;
 pub mod sqlgen;
 pub use generator::{
@@ -162,11 +162,11 @@ pub struct Builder {
     config: Config,
     base: PathBuf,
 }
-pub fn configure(policy: impl Into<PathBuf>) -> Builder {
+pub fn configure(program: impl Into<PathBuf>) -> Builder {
     Builder {
         config: Config {
             version: 1,
-            policy: policy.into(),
+            policy: program.into(),
             mode: ModeSelection::Specialized,
             sql: Default::default(),
             actions: vec![],
@@ -210,10 +210,10 @@ impl Builder {
     pub fn generate(self) -> Result<(), Error> {
         let dir =
             std::env::var_os("OUT_DIR").ok_or_else(|| Error::Config("Missing OUT_DIR".into()))?;
-        let policy = read(&self.base.join(&self.config.policy))?;
-        let client = useverdict::AuthorizationClient::postgres(&policy).map_err(Error::Policy)?;
+        let program = read(&self.base.join(&self.config.policy))?;
+        let client = useverdict::AuthorizationClient::postgres(&program).map_err(Error::Policy)?;
         let source = generator::generate_with_queries(
-            &policy,
+            &program,
             self.config.mode,
             &self.config.actions,
             &self.config.queries,
