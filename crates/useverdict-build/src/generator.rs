@@ -333,6 +333,12 @@ impl Generator {
                     "useverdict::Value::Array(candidates.iter().map(|id|useverdict::Value::String(id.0.clone())).collect())".into(),
                     "text",
                 ),
+                Origin::ContextArray(name,types,j) => {
+                    let ty=&types[j];
+                    let array=match ty.as_str() {"int"=>"bigint","boolean"=>"boolean",_=>"text"};
+                    let expr=value(ty,&format!("(&row.{j})"));
+                    (format!("useverdict::Value::Array(bindings.context.{name}.iter().map(|row|{expr}).collect())"),array)
+                }
                 Origin::ContextColumn(rows, j) => {
                     let fact = &self.inputs.context[rows[0]];
                     let ty = fact.terms[j].type_name();

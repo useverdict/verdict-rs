@@ -1,6 +1,7 @@
 //! Structured relational blocks and symbolic parameter origins for a compiled request.
 mod deduction;
 mod guard;
+mod invariant;
 mod mutual;
 mod planner;
 mod proof;
@@ -75,6 +76,8 @@ pub enum Origin {
     Candidate(usize),
     Candidates,
     ContextColumn(Vec<usize>, usize),
+    /// A typed context array independent of the order and count of input rows.
+    ContextArray(String, Vec<String>, usize),
 }
 impl Origin {
     pub fn resolve(&self, request: &Request) -> Option<Value> {
@@ -87,6 +90,20 @@ impl Origin {
             Self::Context(i, j) => Some(request.context.get(*i)?.1.get(*j)?.value()),
             Self::Candidates => Some(Value::Array(
                 request.candidates.iter().map(GroundTerm::value).collect(),
+            )),
+            Self::ContextArray(predicate, types, j) => Some(Value::Array(
+                request
+                    .context
+                    .iter()
+                    .filter(|(name, row)| {
+                        name == predicate
+                            && row
+                                .iter()
+                                .map(GroundTerm::type_name)
+                                .eq(types.iter().map(String::as_str))
+                    })
+                    .map(|(_, row)| row[*j].value())
+                    .collect(),
             )),
             Self::ContextColumn(rows, j) => Some(Value::Array(
                 rows.iter()
@@ -1128,6 +1145,12 @@ pub(crate) fn lower(
     namespace: usize,
     store: Option<&crate::compact::StoreSnapshot>,
 ) -> Result<(SqlPlan, Option<BTreeSet<String>>), String> {
+    let variants = specialize::expand(program)?;
+    let program = variants.as_ref().unwrap_or(program);
+    let configured = invariant::prune_context(program);
+    let program = configured.as_ref().unwrap_or(program);
+    let optimized = invariant::optimize(program, request);
+    let program = optimized.as_ref().unwrap_or(program);
     let mut planner = Planner::new(program, request, profile, namespace);
     planner.store = store;
     let auth = request.predicate == "authorize";
@@ -1140,7 +1163,12 @@ pub(crate) fn lower(
         request.args.len(),
     );
     let deny = ("deny".into(), id.1);
-    let deny = (auth && program.definitions.contains_key(&deny)).then_some(deny);
+    let deny = (auth
+        && program
+            .definitions
+            .get(&deny)
+            .is_some_and(|d| d.declared || !d.clauses.is_empty() || !d.mappings.is_empty()))
+    .then_some(deny);
     let mut demand = vec![];
     for (i, arg) in request.args.iter().enumerate() {
         let mut slot = None;
@@ -1222,9 +1250,7 @@ pub(crate) fn lower(
     {
         return Ok((empty(request), group));
     }
-    let variants = specialize::expand(program)?;
-    let program = variants.as_ref().unwrap_or(program);
-    planner.program = program;
+
     let specialized = deduction::slice(program, &id, deny.as_ref(), &propagated, request)?;
     if let Some(program) = &specialized {
         planner.program = program;
@@ -1370,4 +1396,102 @@ impl SqlPlan {
             }
         }
     }
+}
+
+/// Lower each violation arm independently, without installing dependencies.
+pub(crate) fn audit_invariant(
+    program: &Program,
+    request: &Request,
+    profile: DialectProfile,
+    id: &str,
+    template_only: bool,
+) -> Result<SqlPlan, String> {
+    let variants = specialize::expand(program)?;
+    let program = variants.as_ref().unwrap_or(program);
+    let mut planner = Planner::new(program, request, profile, 0);
+    if profile.array_scans {
+        planner.storage = storage::infer(program);
+    }
+    let mut arms = Vec::new();
+    let mut contextual = false;
+    let mut found = false;
+    for invariant in program
+        .invariants
+        .iter()
+        .filter(|d| !id.is_empty() && d.source.id == id)
+    {
+        found = true;
+        let rule = &invariant.violation;
+        for (atom, _) in rule.inputs() {
+            let def = &program.definitions[&atom.relation];
+            if def.context {
+                contextual = true;
+                if template_only
+                    && program
+                        .context_modes
+                        .get(&(predicate_name(&atom.relation).into(), atom.relation.1))
+                        != Some(&crate::ContextMode::Present)
+                {
+                    return Err("Context audit template requires present context".into());
+                }
+                if !template_only
+                    && !request.context.iter().any(|(name, row)| {
+                        name == predicate_name(&atom.relation)
+                            && row.len() == atom.relation.1
+                            && def.accepts_context(row)
+                    })
+                {
+                    return Err(
+                        "Context-dependent invariant requires context facts for audit".into(),
+                    );
+                }
+            }
+            planner.collect_demands(&atom.relation, vec![None; atom.relation.1]);
+        }
+        for (mut block, _, _) in planner.lower(rule, &vec![])? {
+            if !block.tests.contains(&Expr::False) {
+                block.project(Expr::Integer(1), "v0");
+                arms.push(Query::Select(block));
+            }
+        }
+    }
+    if !found {
+        return Err(format!("Unknown data invariant {id}"));
+    }
+    if !contextual && (!request.context.is_empty() || !program.context_modes.is_empty()) {
+        return Err("Table-only invariant audit requires empty context".into());
+    }
+    if arms.len() > profile.max_compound_terms {
+        return Err("Too many audit branches".into());
+    }
+    let mut block = SelectBlock::default();
+    if arms.is_empty() {
+        block.test(Expr::False);
+        block.project(Expr::Integer(1), "v0");
+    } else if arms.len() == 1 {
+        let Query::Select(single) = arms.pop().unwrap() else {
+            unreachable!()
+        };
+        block = single;
+    } else {
+        let query = compound(arms, true, &planner.arena);
+        block.join(
+            Source::Derived(planner.arena.query(query)),
+            "violations".into(),
+        );
+        block.project(Expr::col("violations", "v0"), "v0");
+    }
+    block.limit = Some(1);
+    let body = planner.arena.query(Query::Select(block));
+    Ok(SqlPlan {
+        nodes: planner.arena.into_nodes(),
+        mapped_sources: planner.mapped_sources,
+        share_tables: false,
+        ctes: planner.ctes,
+        body,
+        recursive: false,
+        params: vec![],
+        origins: planner.origins,
+        columns: vec![],
+    })
 }

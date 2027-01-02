@@ -108,10 +108,7 @@ impl Runner<'_> {
     }
     async fn proof(&mut self, stmt: Statement) -> Result<Json, String> {
         let rows = self.run(&stmt).await?;
-        let steps = stmt.positive_witness(&rows)?.unwrap_or_default();
-        let value = !rows.is_empty();
-        let steps=steps.iter().map(|fact|json!({"predicate":fact.name,"terms":fact.terms.iter().map(wire).collect::<Vec<_>>()})).collect::<Vec<_>>();
-        Ok(json!({"kind":"proof","value":value,"steps":steps}))
+        proof_result(&stmt,&rows)
     }
 }
 fn values(rows: Vec<GroundTerm>) -> Json {

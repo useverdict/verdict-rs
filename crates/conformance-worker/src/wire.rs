@@ -94,3 +94,36 @@ pub fn pair_groups(op: &Json) -> Result<PairGroups, String> {
     }
     Ok(groups)
 }
+
+/// Serialize the selected certificate with source metadata only when cited.
+pub fn proof_result(
+    stmt: &useverdict::sqlite::Statement,
+    rows: &[Vec<Value>],
+) -> Result<Json, String> {
+    let witness = stmt.proof_witness(rows)?.unwrap_or_default();
+    let steps=witness.steps.iter().map(|step|{
+        let mut value=json!({"predicate":step.fact.name,"terms":step.fact.terms.iter().map(wire).collect::<Vec<_>>()});
+        if let Some(id)=&step.assumed_by {value["assumedBy"]=json!(id);}
+        value
+    }).collect::<Vec<_>>();
+    let mut result = json!({"kind":"proof","value":!rows.is_empty(),"steps":steps});
+    if !witness.assumptions.is_empty() {
+        result["assumptions"] = Json::Array(
+            witness
+                .assumptions
+                .iter()
+                .map(|source| {
+                    let mut value = json!({"id":source.id,"rule":source.rule});
+                    if let Some(label) = &source.label {
+                        value["label"] = json!(label);
+                    }
+                    if let Some(rationale) = &source.rationale {
+                        value["rationale"] = json!(rationale);
+                    }
+                    value
+                })
+                .collect(),
+        );
+    }
+    Ok(result)
+}

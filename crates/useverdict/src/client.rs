@@ -54,6 +54,8 @@ struct Shape {
     literals: Vec<Option<String>>,
     globals: BTreeMap<String, String>,
     context: Vec<(String, Vec<String>)>,
+    context_modes: BTreeMap<crate::clause::Relation, ContextMode>,
+    context_buckets: Vec<u8>,
     candidates: Vec<String>,
     equalities: Vec<(usize, usize)>,
     mode: u8,
@@ -115,9 +117,45 @@ impl Shape {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.type_name().into()))
                 .collect(),
+            context_modes: program.context_modes.clone(),
+            context_buckets: program
+                .invariants
+                .iter()
+                .flat_map(|d| d.violation.inputs())
+                .filter_map(|(atom, _)| {
+                    let def = &program.definitions[&atom.relation];
+                    if !def.context_types.contains(&atom.types)
+                        || program.context_modes.contains_key(&atom.relation)
+                    {
+                        return None;
+                    }
+                    Some(
+                        request
+                            .context
+                            .iter()
+                            .filter(|(name, terms)| {
+                                name == &atom.relation.0
+                                    && terms
+                                        .iter()
+                                        .map(GroundTerm::type_name)
+                                        .eq(atom.types.iter().map(String::as_str))
+                            })
+                            .take(2)
+                            .count() as u8,
+                    )
+                })
+                .collect(),
             context: request
                 .context
                 .iter()
+                .filter(|(name, terms)| {
+                    let key = (name.clone(), terms.len());
+                    // Mapped arrays bind by signature. Positional context
+                    // sources still need the exact row order in the key.
+                    !(program.database.is_some()
+                        && request.mode != Mode::Proof
+                        && program.context_modes.contains_key(&key))
+                })
                 .map(|(name, terms)| (name.clone(), types(terms)))
                 .collect(),
             candidates: types(&request.candidates),
@@ -130,10 +168,11 @@ impl Shape {
         }
     }
 }
-struct Template {
-    sql: String,
-    columns: Vec<String>,
-    origins: Vec<plan::Origin>,
+/// SQL and parameter origins before request values are bound.
+pub struct Template {
+    pub sql: String,
+    pub columns: Vec<String>,
+    pub origins: Vec<plan::Origin>,
 }
 #[derive(Clone)]
 pub struct GeneralClient {
@@ -141,7 +180,80 @@ pub struct GeneralClient {
     shared: bool,
     cache: Arc<Mutex<BTreeMap<Shape, Arc<Template>>>>,
 }
+/// A context relation can be supplied dynamically, required, or known empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContextMode {
+    Dynamic,
+    Present,
+    Absent,
+}
+
 impl GeneralClient {
+    /// Configure a predicate name or a name/arity pair. Required signatures
+    /// must each have a matching row when the statement is bound.
+    pub fn with_context_modes(
+        mut self,
+        modes: impl IntoIterator<Item = (impl AsRef<str>, ContextMode)>,
+    ) -> Result<Self, String> {
+        let mut effective = BTreeMap::new();
+        for (key, mode) in modes {
+            let name = key.as_ref();
+            let mut found = false;
+            for (id, def) in &self.program.definitions {
+                if def.context && (name == id.0 || name == format!("{}/{}", id.0, id.1)) {
+                    found = true;
+                    if effective
+                        .insert(id.clone(), mode)
+                        .is_some_and(|old| old != mode)
+                    {
+                        return Err(format!("Conflicting context modes for {name}"));
+                    }
+                }
+            }
+            if !found {
+                return Err(format!("Unknown context predicate {name}"));
+            }
+        }
+        effective.retain(|_, mode| *mode != ContextMode::Dynamic);
+        Arc::make_mut(&mut self.program).context_modes = effective;
+        Ok(self)
+    }
+
+    /// Compile a violation query against the original mappings. A returned
+    /// row means the named invariant is violated.
+    pub fn audit_invariant(&self, id: &str, inputs: &Inputs) -> Result<Statement, String> {
+        let request = inputs.request("", vec![], Mode::Check);
+        self.validate_inputs(&request, false)?;
+        let plan = plan::audit_invariant(&self.program, &request, self.profile(), id, false)?;
+        let (sql, origins) = crate::emit::template(&plan, self.profile());
+        let params = origins
+            .iter()
+            .map(|origin| {
+                origin
+                    .resolve(&request)
+                    .ok_or("Missing audit input".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Statement {
+            sql,
+            params,
+            columns: vec![],
+        })
+    }
+
+    /// Compile an audit before required context rows arrive. Every context
+    /// signature used by the invariant must be configured as present.
+    pub fn audit_invariant_template(&self, id: &str) -> Result<Template, String> {
+        let request = Inputs::default().request("", vec![], Mode::Check);
+        let plan = plan::audit_invariant(&self.program, &request, self.profile(), id, true)?;
+        let (sql, origins) = crate::emit::template(&plan, self.profile());
+        Ok(Template {
+            sql,
+            origins,
+            columns: vec![],
+        })
+    }
+
     pub fn new(source: &str) -> Result<Self, String> {
         Self::compile(source, "sqlite")
     }
@@ -212,8 +324,33 @@ impl GeneralClient {
         self.prepare_scope(request, Scope::Full)
     }
 
+    /// Warm a template with configured context modes before facts arrive.
+    /// Binding a runtime request still validates each required signature.
+    pub fn prepare_template(&self, request: &Request) -> Result<Arc<Template>, String> {
+        self.template(request, Scope::Full, true)
+    }
+
     fn prepare_scope(&self, request: &Request, scope: Scope) -> Result<Statement, String> {
-        self.validate_inputs(request)?;
+        let template = self.template(request, scope, false)?;
+        let params = template
+            .origins
+            .iter()
+            .map(|origin| origin.resolve(request).ok_or("Missing input".to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Statement {
+            sql: template.sql.clone(),
+            params,
+            columns: template.columns.clone(),
+        })
+    }
+
+    fn template(
+        &self,
+        request: &Request,
+        scope: Scope,
+        template_only: bool,
+    ) -> Result<Arc<Template>, String> {
+        self.validate_inputs(request, template_only)?;
         let mut shared_request;
         let request = if self.shared && !request.shared_action && request.predicate == "authorize" {
             shared_request = request.clone();
@@ -267,16 +404,7 @@ impl GeneralClient {
                 template
             }
         };
-        let params = template
-            .origins
-            .iter()
-            .map(|origin| origin.resolve(request).ok_or("Missing input".to_string()))
-            .collect::<Result<_, _>>()?;
-        Ok(Statement {
-            sql: template.sql.clone(),
-            params,
-            columns: template.columns.clone(),
-        })
+        Ok(template)
     }
 
     // Derive policy variants only on cache misses. Never retain request payloads.
@@ -306,7 +434,31 @@ impl GeneralClient {
         program
     }
 
-    fn validate_inputs(&self, request: &Request) -> Result<(), String> {
+    fn validate_inputs(&self, request: &Request, template_only: bool) -> Result<(), String> {
+        for (id, mode) in &self.program.context_modes {
+            let def = &self.program.definitions[id];
+            let rows = request
+                .context
+                .iter()
+                .filter(|(name, row)| name == &id.0 && row.len() == id.1)
+                .collect::<Vec<_>>();
+            if *mode == ContextMode::Absent && !rows.is_empty() {
+                return Err(format!("Unexpected facts for absent context {}", id.0));
+            }
+            if (!template_only || !request.context.is_empty())
+                && *mode == ContextMode::Present
+                && (rows.is_empty()
+                    || def.context_types.iter().any(|types| {
+                        !rows.iter().any(|(_, row)| {
+                            row.iter()
+                                .map(GroundTerm::type_name)
+                                .eq(types.iter().map(String::as_str))
+                        })
+                    }))
+            {
+                return Err(format!("Missing required context {}", id.0));
+            }
+        }
         for (k, ty) in &self.program.globals {
             if request.globals.get(k).is_some_and(|v| v.type_name() != ty) {
                 return Err(format!("Invalid global type for {k}"));
@@ -321,11 +473,12 @@ impl GeneralClient {
             if !def.context && self.program.database.is_some() {
                 return Err(format!("Context not allowed for {name}"));
             }
-            if def
-                .types
-                .iter()
-                .zip(terms)
-                .any(|(ty, v)| !ty.is_empty() && ty != v.type_name())
+            if !def.accepts_context(terms)
+                || def
+                    .types
+                    .iter()
+                    .zip(terms)
+                    .any(|(ty, v)| !ty.is_empty() && ty != v.type_name())
             {
                 return Err(format!("Invalid context type for {name}"));
             }
@@ -540,7 +693,7 @@ impl AuthorizationClient {
             Mode::Bindings,
         );
         if candidates.is_empty() {
-            self.0.validate_inputs(&request)?;
+            self.0.validate_inputs(&request, false)?;
             return Ok(Statement {
                 sql: "SELECT NULL WHERE FALSE".into(),
                 params: vec![],
@@ -652,7 +805,7 @@ impl Sql<'_> {
             .insert(2, (resource.alias.into(), resource.name.into()));
         request.correlated = true;
         request.shared_action = self.0.0.shared;
-        self.0.0.validate_inputs(&request)?;
+        self.0.0.validate_inputs(&request, false)?;
         let mut plan = plan::build(&self.0.0.program, &request, self.0.0.profile())?;
         crate::root::elide(&self.0.0.program, &mut plan, table, resource)?;
         Ok(Statement {
@@ -776,7 +929,7 @@ impl Sql<'_> {
         if offset == 0 {
             return self.0.0.prepare(request);
         }
-        self.0.0.validate_inputs(request)?;
+        self.0.0.validate_inputs(request, false)?;
         if offset > 32766 {
             return Err("Too many SQLite parameters".into());
         }

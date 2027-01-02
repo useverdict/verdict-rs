@@ -59,6 +59,15 @@ fn negative_preserves_ids_and_reports_rejection() {
     )
     .unwrap();
     writeln!(input, r#"{{"id":"a","policyVd":"\ud800"}}"#).unwrap();
+    let mixed = r#"@database("postgres");
+        @table("p",id:"text") declare p(User);
+        allow(u,"read",User:"a") if p(u) or p(u) and p(u);"#;
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"id":"mixed","policyVd":mixed})
+    )
+    .unwrap();
     write!(
         input,
         r#"{{"id":"b","policyVd":"x","inlineSql":"select 1"}}"#
@@ -75,9 +84,11 @@ fn negative_preserves_ids_and_reports_rejection() {
     assert_eq!(responses[1]["id"], "surrogate");
     assert_eq!(responses[1]["error"]["code"], "INVALID_REQUEST");
     assert_eq!(responses[2]["id"], "a");
-    assert_eq!(responses[3]["id"], "b");
+    assert_eq!(responses[3]["id"], "mixed");
+    assert_eq!(responses[3]["rejected"], false);
+    assert_eq!(responses[4]["id"], "b");
     assert_eq!(responses[2]["rejected"], true);
-    assert_eq!(responses[3]["rejected"], true);
+    assert_eq!(responses[4]["rejected"], true);
 }
 
 #[test]

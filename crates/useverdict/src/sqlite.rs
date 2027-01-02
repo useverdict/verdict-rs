@@ -22,6 +22,16 @@ impl Statement {
         self.proof_rows(rows, false)
     }
 
+    /// Decode a positive certificate, retaining the assumptions used by its winning derivation.
+    pub fn proof_witness(
+        &self,
+        rows: &[Vec<Value>],
+    ) -> Result<Option<crate::ProofWitness>, String> {
+        crate::witness::decode_proof(rows, true, &|tag, value| {
+            decode_value(tag.as_str().ok_or("Invalid proof type")?, value)
+        })
+    }
+
     /// Decode a certificate using only positive atom derivations.
     #[doc(hidden)]
     pub fn positive_witness(
