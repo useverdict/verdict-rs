@@ -1,8 +1,10 @@
 use super::{Atom, Parser, Signatures, Term, match_types, name};
+use crate::clause::{self, Clause, Test};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// One source declaration, regardless of the number of premise alternatives.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DataInvariant {
     pub id: String,
     pub label: Option<String>,
@@ -13,6 +15,7 @@ pub struct DataInvariant {
 }
 
 pub(super) struct Invariant {
+    negated: bool,
     source: DataInvariant,
     premises: Vec<Vec<FormulaAtom>>,
     conclusion: Vec<FormulaAtom>,
@@ -91,6 +94,7 @@ impl Parser {
             context_predicates: BTreeSet::new(),
         };
         self.invariants.push(Invariant {
+            negated,
             source,
             premises,
             conclusion,
@@ -263,6 +267,7 @@ pub(super) fn validate(
 ) -> Result<Vec<DataInvariant>, String> {
     let mut result = Vec::new();
     for mut invariant in std::mem::take(&mut parser.invariants) {
+        let mut branches = Vec::new();
         for premise in &mut invariant.premises {
             let split = premise.len();
             premise.extend_from_slice(&invariant.conclusion);
@@ -298,12 +303,6 @@ pub(super) fn validate(
                     return Err("derived predicate in invariant".into());
                 }
                 invariant.source.predicates.insert(relation.0.clone());
-                if def.context {
-                    invariant
-                        .source
-                        .context_predicates
-                        .insert(relation.0.clone());
-                }
             }
             let bindings = if split == 0 {
                 &premise[..]
@@ -311,7 +310,27 @@ pub(super) fn validate(
                 &premise[..split]
             };
             validate_bindings(bindings, premise)?;
-            validate_types(premise, signatures)?;
+            for typed in validate_types(premise, signatures)? {
+                for item in typed.iter().filter(|a| a.op.is_none()) {
+                    let def = &parser.program.definitions[&item.atom.relation];
+                    if def.context_types.contains(&item.atom.types) {
+                        invariant
+                            .source
+                            .context_predicates
+                            .insert(item.atom.relation.0.clone());
+                    }
+                }
+                branches.push(lower_branch(
+                    &typed,
+                    split,
+                    invariant.negated,
+                    &invariant.source,
+                ));
+            }
+        }
+        for mut branch in branches {
+            branch.source = invariant.source.clone();
+            parser.program.invariants.push(branch);
         }
         result.push(invariant.source);
     }
@@ -354,7 +373,10 @@ fn validate_bindings(bindings: &[FormulaAtom], atoms: &[FormulaAtom]) -> Result<
 
 type Variables<'a> = BTreeMap<&'a str, &'a str>;
 
-fn validate_types(atoms: &[FormulaAtom], signatures: &Signatures) -> Result<(), String> {
+fn validate_types(
+    atoms: &[FormulaAtom],
+    signatures: &Signatures,
+) -> Result<Vec<Vec<FormulaAtom>>, String> {
     let mut qualifiers = Variables::new();
     for item in atoms {
         for (term, ty) in item.atom.terms.iter().zip(&item.atom.types) {
@@ -366,17 +388,19 @@ fn validate_types(atoms: &[FormulaAtom], signatures: &Signatures) -> Result<(), 
             }
         }
     }
-    let mut branches = vec![qualifiers];
+    let mut branches = vec![(qualifiers, Vec::new())];
     for item in atoms.iter().filter(|a| a.op.is_none()) {
         let variants = signatures
             .get(&item.atom.relation)
             .ok_or("missing invariant declaration")?;
         let mut next = Vec::new();
-        for branch in branches {
+        for (branch, choices) in branches {
             for types in variants {
                 let mut candidate = branch.clone();
                 if match_types(&item.atom, types, &mut candidate) {
-                    next.push(candidate);
+                    let mut chosen = choices.clone();
+                    chosen.push(types.clone());
+                    next.push((candidate, chosen));
                 }
                 if next.len() > 4096 {
                     return Err("too many typed invariant alternatives".into());
@@ -385,11 +409,19 @@ fn validate_types(atoms: &[FormulaAtom], signatures: &Signatures) -> Result<(), 
         }
         branches = next;
     }
-    if branches
-        .into_iter()
-        .any(|vars| compatible_comparisons(atoms, vars))
-    {
-        Ok(())
+    let mut typed = Vec::new();
+    for (vars, choices) in branches {
+        if !compatible_comparisons(atoms, vars) {
+            continue;
+        }
+        let mut branch = atoms.to_vec();
+        for (item, types) in branch.iter_mut().filter(|a| a.op.is_none()).zip(choices) {
+            item.atom.types = types;
+        }
+        typed.push(branch);
+    }
+    if !typed.is_empty() {
+        Ok(typed)
     } else {
         Err("no matching invariant declaration".into())
     }
@@ -434,4 +466,87 @@ fn compatible_comparisons<'a>(atoms: &'a [FormulaAtom], mut vars: Variables<'a>)
             && left == right
             && (!left.starts_with(char::is_uppercase) || matches!(op, "=" | "!="))
     })
+}
+
+/// Build the dependency and its independent violation query from a typed arm.
+fn lower_branch(
+    items: &[FormulaAtom],
+    split: usize,
+    denial: bool,
+    source: &DataInvariant,
+) -> clause::Invariant {
+    let mut body = Clause::default();
+    let mut conclusion = None;
+    let mut equality = None;
+    let mut violation = Clause::default();
+    let mut bound = BTreeSet::new();
+    for item in &items[..if denial { items.len() } else { split }] {
+        if item.op.is_none() && !item.negated {
+            bound.extend(item.atom.terms.iter().filter_map(Term::variable));
+        }
+    }
+    for (i, item) in items.iter().enumerate() {
+        let atom = &item.atom;
+        let invert = i >= split && !denial;
+        if let Some(op) = &item.op {
+            let a = atom.terms[0].clone();
+            let b = atom.terms[1].clone();
+            if invert {
+                if op == "=" {
+                    equality = Some((a.clone(), b.clone()));
+                }
+                let inverse = match op.as_str() {
+                    "=" => "!=",
+                    "!=" => "=",
+                    "<" => ">=",
+                    "<=" => ">",
+                    ">" => "<=",
+                    ">=" => "<",
+                    _ => unreachable!(),
+                };
+                violation.tests.push(Test::Compare(a, inverse.into(), b));
+            } else {
+                let test = Test::Compare(a, op.clone(), b);
+                body.tests.push(test.clone());
+                violation.tests.push(test);
+            }
+        } else if invert {
+            conclusion = Some(atom.clone());
+            violation.tests.push(Test::Not(atom.clone()));
+        } else if item.negated {
+            body.tests.push(Test::Not(atom.clone()));
+            violation.tests.push(Test::Not(atom.clone()));
+        } else {
+            body.joins.push(atom.clone());
+            violation.joins.push(atom.clone());
+        }
+    }
+    loop {
+        let before = bound.len();
+        for test in &body.tests {
+            if let Test::Compare(a, op, b) = test
+                && op == "="
+            {
+                for (left, right) in [(a, b), (b, a)] {
+                    if let Some(name) = left.variable()
+                        && right.variable().is_none_or(|v| bound.contains(v))
+                        && bound.insert(name)
+                    {
+                        violation.equalities.push((name.into(), right.clone()));
+                    }
+                }
+            }
+        }
+        if before == bound.len() {
+            break;
+        }
+    }
+    clause::Invariant {
+        source: source.clone(),
+        body,
+        conclusion,
+        equality,
+        denial,
+        violation,
+    }
 }

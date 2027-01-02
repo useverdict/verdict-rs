@@ -32,9 +32,11 @@ test('the expected outcome is exact for each seed', () => {
   assert.throws(() => checkScore('rust', {...score, signatures: {CRASH: 1}}, 'unsupported_capability'));
 });
 
-test('negative success requires explicit rejection', () => {
+test('negative success requires rejection except for valid mixed connectives', () => {
   assert.equal(negativeScore({ok: true, rejected: true}).passed, 1);
-  assert.throws(() => negativeScore({ok: true, rejected: false}));
+  assert.equal(negativeScore({ok: true, rejected: false}, 'unparenthesized-or').passed, 1);
+  assert.throws(() => negativeScore({ok: true, rejected: false}, 'zero-arity'));
+  assert.throws(() => negativeScore({ok: true}, 'unparenthesized-or'));
   assert.throws(() => negativeScore({ok: true}));
 });
 

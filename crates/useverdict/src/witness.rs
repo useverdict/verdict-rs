@@ -1,11 +1,43 @@
 use crate::{GroundTerm, Value};
 
-/// Resolve each breadth-first layer before expanding its chosen derivations.
+/// A grounded derivation in dependency order, with its cited assumptions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProofWitness {
+    pub steps: Vec<ProofStep>,
+    pub assumptions: Vec<ProofAssumption>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofStep {
+    pub fact: crate::Fact,
+    pub assumed_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofAssumption {
+    pub id: String,
+    pub rule: String,
+    pub label: Option<String>,
+    pub rationale: Option<String>,
+}
+
 pub(crate) fn decode_witness(
     rows: &[Vec<Value>],
     positive: bool,
     decode: &impl Fn(&serde_json::Value, Value) -> Result<GroundTerm, String>,
 ) -> Result<Option<Vec<crate::Fact>>, String> {
+    Ok(
+        decode_proof(rows, positive, decode)?
+            .map(|w| w.steps.into_iter().map(|s| s.fact).collect()),
+    )
+}
+
+/// Resolve each breadth-first layer before expanding its chosen derivations.
+pub(crate) fn decode_proof(
+    rows: &[Vec<Value>],
+    positive: bool,
+    decode: &impl Fn(&serde_json::Value, Value) -> Result<GroundTerm, String>,
+) -> Result<Option<ProofWitness>, String> {
     use serde_json::Value as Json;
     use std::collections::{BTreeMap, BTreeSet};
     let mut goals = Vec::new();
@@ -21,6 +53,10 @@ pub(crate) fn decode_witness(
         let mut parts = Vec::new();
         while let Some(part) = pending.pop() {
             match part {
+                Json::Array(items) if items.first().and_then(Json::as_str) == Some("") => {
+                    assumption(&items)?;
+                    parts.push(Json::Array(items));
+                }
                 Json::Array(items) if items.last().is_some_and(Json::is_array) => {
                     pending.extend(items.into_iter().rev())
                 }
@@ -31,7 +67,13 @@ pub(crate) fn decode_witness(
         // It contributes to the decision but cannot certify a positive proof.
         if positive && parts.iter().any(Json::is_null) {
             if vertex.is_empty() {
-                goals.push(Vec::new());
+                goals.push(
+                    parts
+                        .into_iter()
+                        .filter(|p| p.get(0).and_then(Json::as_str) == Some(""))
+                        .map(|p| Json::Array(p.as_array().unwrap()[..2].to_vec()))
+                        .collect(),
+                );
             }
             continue;
         }
@@ -57,10 +99,7 @@ pub(crate) fn decode_witness(
         } else {
             frontier.push(index);
         }
-        let order = Json::Array(parts.clone())
-            .to_string()
-            .encode_utf16()
-            .collect::<Vec<_>>();
+        let order = premise_order(parts.iter());
         edges.push((vertex.as_str(), parts, order));
     }
     if goals.is_empty() {
@@ -103,22 +142,34 @@ pub(crate) fn decode_witness(
                     };
                     stack.extend(edges[*index].1.iter().rev());
                 }
-            } else if seen.insert(part.to_string()) {
+            } else if seen.insert(fact_key(part).to_string()) {
                 facts.push(part);
             }
         }
-        let order = serde_json::to_string(&facts)
-            .map_err(|e| e.to_string())?
-            .encode_utf16()
-            .collect::<Vec<_>>();
-        let rank = (facts.len(), order);
-        if !facts.is_empty() && best.as_ref().is_none_or(|(old, _)| &rank < old) {
+        let order = premise_order(facts.iter().copied());
+        let count = facts
+            .iter()
+            .filter(|p| p.get(0).and_then(Json::as_str) != Some("") || p.get(2).is_some())
+            .count();
+        let rank = (count == 0, count, order);
+        if best.as_ref().is_none_or(|(old, _)| &rank < old) {
             best = Some((rank, facts));
         }
     }
-    let mut steps = Vec::new();
+    let mut witness = ProofWitness::default();
     for root in best.map(|(_, facts)| facts).unwrap_or_default() {
-        let (name, fields) = root
+        let mut assumed_by = None;
+        if root.get(0).and_then(Json::as_str) == Some("") {
+            let source = assumption(root.as_array().unwrap())?;
+            assumed_by = Some(source.id.clone());
+            if !witness.assumptions.iter().any(|a| a.id == source.id) {
+                witness.assumptions.push(source);
+            }
+            if root.get(2).is_none() {
+                continue;
+            }
+        }
+        let (name, fields) = fact_key(root)
             .as_array()
             .and_then(|fields| fields.split_first())
             .ok_or("Invalid proof step")?;
@@ -136,10 +187,60 @@ pub(crate) fn decode_witness(
             };
             terms.push(decode(&pair[0], value)?);
         }
-        steps.push(crate::Fact {
-            name: name.as_str().ok_or("Invalid proof predicate")?.into(),
-            terms,
+        witness.steps.push(ProofStep {
+            assumed_by,
+            fact: crate::Fact {
+                name: name.as_str().ok_or("Invalid proof predicate")?.into(),
+                terms,
+            },
         });
     }
-    Ok(Some(steps))
+    Ok(Some(witness))
+}
+
+/// Rank grounded facts by their tuple and then by their assumption metadata.
+fn premise_order<'a>(parts: impl Iterator<Item = &'a serde_json::Value>) -> Vec<u16> {
+    let mut keys = Vec::new();
+    for part in parts {
+        keys.push(fact_key(part).to_string());
+        if part.get(0).and_then(serde_json::Value::as_str) == Some("") {
+            keys.push(part[1].as_str().unwrap().to_string());
+        }
+    }
+    format!("[{}]", keys.join(",")).encode_utf16().collect()
+}
+
+fn fact_key(part: &serde_json::Value) -> &serde_json::Value {
+    if part.get(0).and_then(serde_json::Value::as_str) == Some("") {
+        part.get(2).unwrap_or(part)
+    } else {
+        part
+    }
+}
+
+fn assumption(items: &[serde_json::Value]) -> Result<ProofAssumption, String> {
+    if !(2..=3).contains(&items.len())
+        || items.get(2).is_some_and(|t| {
+            t.get(0)
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty)
+        })
+    {
+        return Err("Invalid assumption premise".into());
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(items[1].as_str().ok_or("Invalid assumption")?)
+            .map_err(|e| e.to_string())?;
+    let field = |key: &str| {
+        json.get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(ProofAssumption {
+        id: field("id").ok_or("Missing assumption id")?,
+        rule: field("rule").ok_or("Missing assumption rule")?,
+        label: field("label"),
+        rationale: field("rationale"),
+    })
 }

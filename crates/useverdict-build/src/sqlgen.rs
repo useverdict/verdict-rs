@@ -378,7 +378,10 @@ fn call(
     let raw = useverdict::postgres::emit(&plan);
     let mut contextual = BTreeMap::new();
     for (index, origin) in plan.origins.iter().enumerate() {
-        if matches!(origin, Origin::Context(..) | Origin::ContextColumn(..)) {
+        if matches!(
+            origin,
+            Origin::Context(..) | Origin::ContextColumn(..) | Origin::ContextArray(..)
+        ) {
             params.push(origin.resolve(&request).ok_or("Missing inline context")?);
             contextual.insert(index, format!("${}", params.len()));
         }

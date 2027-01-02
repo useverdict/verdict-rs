@@ -1056,6 +1056,9 @@ impl Parser {
             }
             def.declared = true;
             def.context |= d.context;
+            if d.context && !def.context_types.contains(&source.types) {
+                def.context_types.push(source.types.clone());
+            }
             if !logical && !source.table.is_empty() {
                 def.mappings.push(source.clone());
             }

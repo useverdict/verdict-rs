@@ -92,6 +92,8 @@ pub mod sqlite;
 mod witness;
 #[cfg(feature = "compiler")]
 pub use client::*;
+#[cfg(any(feature = "compiler", feature = "aot"))]
+pub use witness::{ProofAssumption, ProofStep, ProofWitness};
 #[cfg(feature = "compiler")]
 mod root;
 #[cfg(feature = "compiler")]

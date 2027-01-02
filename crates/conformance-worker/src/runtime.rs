@@ -211,10 +211,7 @@ impl Runner<'_> {
         if kind == "prove" {
             let stmt = self.client.general().prove(&fact(op)?, self.inputs)?;
             let rows = self.run(&stmt)?;
-            let steps = stmt.positive_witness(&rows)?.unwrap_or_default();
-            let value = !rows.is_empty();
-            let steps=steps.iter().map(|fact|json!({"predicate":fact.name,"terms":fact.terms.iter().map(wire).collect::<Vec<_>>()})).collect::<Vec<_>>();
-            return Ok(json!({"kind":"proof","value":value,"steps":steps}));
+            return proof_result(&stmt, &rows);
         }
         if op.get("pairs").is_some() {
             return self.pairs(op);

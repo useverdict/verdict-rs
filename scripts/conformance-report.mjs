@@ -801,9 +801,12 @@ export function checkScore(target, score, expected) {
   assert.deepEqual(score.signatures, expected ? {[expected]: 1} : {}, target);
 }
 
-export function negativeScore(response) {
+export function negativeScore(response, mutation) {
   if (response.ok === true) {
-    assert.equal(response.rejected, true, response.id);
+    // Verdict gives "and" higher precedence than "or", so this mutation
+    // can compile successfully. Other negative inputs must be rejected.
+    assert.equal(typeof response.rejected, 'boolean', response.id);
+    if (mutation !== 'unparenthesized-or') assert.equal(response.rejected, true, response.id);
     return {passed: 1, failed: 0, signatures: {}};
   }
   assert.equal(response.ok, false);

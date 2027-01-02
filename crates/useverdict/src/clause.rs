@@ -1,10 +1,31 @@
 //! Typed Horn clauses. A relation's arity is part of its identity.
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use crate::language::DataInvariant;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Invariant {
+    pub source: DataInvariant,
+    pub body: Clause,
+    pub conclusion: Option<Atom>,
+    pub equality: Option<(Term, Term)>,
+    pub denial: bool,
+    pub violation: Clause,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    pub source: DataInvariant,
+    pub fact: Option<Atom>,
+    pub premises: Vec<Atom>,
+}
+
 pub type Relation = (String, usize);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Program {
+    pub(crate) context_modes: BTreeMap<Relation, crate::client::ContextMode>,
+    pub(crate) invariants: Vec<Invariant>,
     pub profile: Option<String>,
     pub database: Option<String>,
     pub globals: BTreeMap<String, String>,
@@ -17,6 +38,7 @@ pub struct Definition {
     pub types: Vec<String>,
     pub mappings: Vec<Mapping>,
     pub context: bool,
+    pub context_types: Vec<Vec<String>>,
     pub clauses: Vec<Clause>,
 }
 
@@ -40,6 +62,7 @@ pub enum Where {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Clause {
+    pub evidence: Vec<Evidence>,
     pub rule_index: Option<usize>,
     pub head: Atom,
     pub joins: Vec<Atom>,
@@ -370,6 +393,17 @@ pub struct SeedJoin {
 }
 
 impl Definition {
+    /// Match the full signature before binding a context row to a variant.
+    pub(crate) fn accepts_context(&self, row: &[crate::GroundTerm]) -> bool {
+        self.context_types.is_empty()
+            || self.context_types.iter().any(|types| {
+                types
+                    .iter()
+                    .map(String::as_str)
+                    .eq(row.iter().map(crate::GroundTerm::type_name))
+            })
+    }
+
     pub fn linear_step(&self) -> Option<LinearStep> {
         let mut recursive = self.clauses.iter().filter(|c| c.recursive);
         let rule = recursive.next()?;

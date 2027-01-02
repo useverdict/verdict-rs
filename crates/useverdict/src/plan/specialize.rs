@@ -14,7 +14,13 @@ pub(super) fn expand(program: &Program) -> Result<Option<Program>, String> {
                 choices.push(mapping.types.clone());
             }
         }
-        if (def.context || (def.declared && def.mappings.is_empty()))
+        for types in &def.context_types {
+            if !choices.contains(types) {
+                choices.push(types.clone());
+            }
+        }
+        if ((def.context && def.context_types.is_empty())
+            || (def.declared && !def.context && def.mappings.is_empty()))
             && !choices.contains(&def.types)
         {
             choices.push(def.types.clone());
@@ -55,12 +61,20 @@ pub(super) fn expand(program: &Program) -> Result<Option<Program>, String> {
         union.mappings.clear();
         union.declared = false;
         union.context = false;
+        union.context_types.clear();
         for (index, types) in choices.iter().enumerate() {
             let variant = variant(id, index);
             let mut source = Definition {
                 types: types.clone(),
                 declared: def.declared && def.types == *types,
-                context: def.context && def.types == *types,
+                context: def.context_types.contains(types)
+                    || (def.context && def.context_types.is_empty() && def.types == *types),
+                context_types: def
+                    .context_types
+                    .iter()
+                    .filter(|t| *t == types)
+                    .cloned()
+                    .collect(),
                 mappings: def
                     .mappings
                     .iter()
@@ -95,6 +109,21 @@ pub(super) fn expand(program: &Program) -> Result<Option<Program>, String> {
             });
         }
         result.definitions.insert(id.clone(), union);
+    }
+    for invariant in &mut result.invariants {
+        for atom in invariant
+            .body
+            .atoms_mut()
+            .chain(invariant.conclusion.iter_mut())
+            .chain(invariant.violation.atoms_mut())
+        {
+            if let Some(choices) = signatures.get(&atom.relation)
+                && choices.len() > 1
+                && let Some(i) = choices.iter().position(|types| *types == atom.types)
+            {
+                atom.relation = variant(&atom.relation, i);
+            }
+        }
     }
     result.stratify()?;
     Ok(Some(result))
